@@ -19,6 +19,9 @@ checks. The 8.2.9,
 8.2.10, 8.4.6, 8.4.7, 8.6.6, 8.6.7, 8.8.2, 8.8.3, 8.10.1 and 8.10.2
 replica-flush defrag tests scale the allowance with jemalloc's page size,
 retaining the original 2 MB at 4 KB and all lifecycle assertions.
+Later maintenance versions in the 8.2/8.4/8.6/8.8/8.10 series reuse the
+latest reviewed patch only when its source hunks (or reverse hunks) match.
+The reported fix ID identifies that reviewed baseline, not the source version.
 Every applicable patch fails closed for unknown source states.
 """
 
@@ -214,7 +217,10 @@ def _apply_reviewed_patch(
     )
     if reverse_check.returncode == 0:
         return f"present:{fix_id}"
-    raise FixError("Redis tests do not match the reviewed patch states")
+    raise FixError(
+        f"Redis tests do not match the reviewed patch states: {patch_file.name}; "
+        "review upstream changes before updating this patch"
+    )
 
 
 def apply_upstream_test_fixes(redis_version: str, source_root: Path) -> str:
@@ -222,6 +228,13 @@ def apply_upstream_test_fixes(redis_version: str, source_root: Path) -> str:
     if match is None:
         raise FixError("Redis version must be canonical major.minor.patch")
     major, minor, patch = (int(component) for component in match.groups())
+    # Reuse reviewed source states within a maintenance series. git apply checks
+    # every hunk (or its reverse); a changed upstream state still fails closed.
+    maintenance_baselines = {2: 11, 4: 8, 6: 8, 8: 4, 10: 3}
+    if major == 8 and minor in maintenance_baselines:
+        baseline = maintenance_baselines[minor]
+        if patch >= baseline:
+            redis_version = f"8.{minor}.{baseline}"
     if redis_version == "8.2.11":
         return _apply_reviewed_patch(
             source_root,

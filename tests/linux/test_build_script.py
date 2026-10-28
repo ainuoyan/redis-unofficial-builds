@@ -75,8 +75,8 @@ class BuildScriptTests(unittest.TestCase):
             script,
         )
         self.assertLess(
-            script.index('make -j"$(nproc)" "${make_args[@]}"'),
             script.index('python3.11 "$UPSTREAM_TEST_FIX_HELPER"'),
+            script.index('make -j"$(nproc)" "${make_args[@]}"'),
         )
         self.assertLess(
             script.index('python3.11 "$UPSTREAM_TEST_FIX_HELPER"'),
