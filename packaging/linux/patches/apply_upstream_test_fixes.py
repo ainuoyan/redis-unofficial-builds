@@ -228,6 +228,17 @@ def apply_upstream_test_fixes(redis_version: str, source_root: Path) -> str:
     if match is None:
         raise FixError("Redis version must be canonical major.minor.patch")
     major, minor, patch = (int(component) for component in match.groups())
+    if (major, minor) == (8, 8) and patch >= 5:
+        return _apply_reviewed_patch(
+            source_root,
+            Path(__file__).with_name("redis-8.8.5-test-stability.patch"),
+            (
+                Path("tests/unit/memefficiency.tcl"),
+                Path("tests/unit/hotkeys.tcl"),
+                Path("tests/unit/type/list.tcl"),
+            ),
+            "redis-8.8.5-defrag-and-test-stability",
+        )
     # Reuse reviewed source states within a maintenance series. git apply checks
     # every hunk (or its reverse); a changed upstream state still fails closed.
     maintenance_baselines = {2: 11, 4: 8, 6: 8, 8: 4, 10: 3}

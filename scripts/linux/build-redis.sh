@@ -329,6 +329,8 @@ case "$redis_test_fix_status" in
   present:redis-8.6.8-defrag-page-size-stability|\
   applied:redis-8.8.4-defrag-page-size-stability|\
   present:redis-8.8.4-defrag-page-size-stability|\
+  applied:redis-8.8.5-defrag-and-test-stability|\
+  present:redis-8.8.5-defrag-and-test-stability|\
   applied:redis-8.10.3-defrag-page-size-stability|\
   present:redis-8.10.3-defrag-page-size-stability) ;;
   applied:5400b6ac65d59c6c11c119cfcb547ed0d74a9c8a|\
