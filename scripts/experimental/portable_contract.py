@@ -47,6 +47,7 @@ UPSTREAM_TEST_FIX_PATHS = (
     "packaging/linux/patches/redis-8.8.3-test-stability.patch",
     "packaging/linux/patches/redis-8.8.5-test-stability.patch",
     "packaging/linux/patches/redis-8.10.1-hfe-test-timeout.patch",
+    "packaging/linux/patches/redis-8.10.4-test-stability.patch",
 )
 
 WINDOWS_SERVICE_SOURCE_PATHS = (

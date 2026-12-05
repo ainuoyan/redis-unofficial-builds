@@ -228,6 +228,17 @@ def apply_upstream_test_fixes(redis_version: str, source_root: Path) -> str:
     if match is None:
         raise FixError("Redis version must be canonical major.minor.patch")
     major, minor, patch = (int(component) for component in match.groups())
+    if (major, minor) == (8, 10) and patch >= 4:
+        return _apply_reviewed_patch(
+            source_root,
+            Path(__file__).with_name("redis-8.10.4-test-stability.patch"),
+            (
+                Path("tests/unit/memefficiency.tcl"),
+                Path("tests/unit/hotkeys.tcl"),
+                Path("tests/unit/lazyfree.tcl"),
+            ),
+            "redis-8.10.4-defrag-and-test-stability",
+        )
     if (major, minor) == (8, 8) and patch >= 5:
         return _apply_reviewed_patch(
             source_root,

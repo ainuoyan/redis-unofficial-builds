@@ -30,8 +30,8 @@ class UpstreamTestFixTests(unittest.TestCase):
         for baseline in ("8.2.11", "8.4.8", "8.6.8", "8.8.4", "8.10.3"):
             self._assert_maintenance_patch(baseline, baseline)
             major, minor, patch = baseline.split(".")
-            if baseline == "8.8.4":
-                # 8.8.5 selects a newer baseline with additional test targets.
+            if baseline in ("8.8.4", "8.10.3"):
+                # The next version selects a newer baseline with more targets.
                 continue
             self._assert_maintenance_patch(f"{major}.{minor}.{int(patch) + 1}", baseline)
 
