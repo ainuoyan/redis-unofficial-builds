@@ -315,25 +315,6 @@ printf '%s  %s\n' "$REDIS_SOURCE_SHA256" "$SOURCE_ARCHIVE" | sha256sum --check -
 tar --no-same-owner --no-same-permissions -xzf "$SOURCE_ARCHIVE"
 cd "redis-${REDIS_VERSION}"
 
-# A build host may use 4 KiB pages while the ARM64 runtime uses 64 KiB.
-# Pin the allocator page size in the fresh source tree, including recursive make.
-make_args=(BUILD_TLS=no)
-if [[ "$PACKAGE_ARCH" == arm64 ]]; then
-  make_args+=(JEMALLOC_CONFIGURE_OPTS=--with-lg-page=16)
-fi
-
-if [[ -x scripts/build.sh ]]; then
-  # Redis 8.10+ builds bundled modules by default. This backend intentionally
-  # publishes the stable core profile; a full profile needs a separate variant
-  # and pinned Rust/LLVM/CMake dependency chain.
-  make -j"$(nproc)" build redis "${make_args[@]}"
-else
-  make -j"$(nproc)" "${make_args[@]}"
-fi
-[[ -f ./runtest && -x ./runtest && ! -L ./runtest ]] || {
-  echo "Redis test runner must be a regular executable file." >&2
-  exit 1
-}
 redis_test_fix_status="$(
   python3.11 "$UPSTREAM_TEST_FIX_HELPER" \
     --redis-version "$REDIS_VERSION" \
@@ -348,7 +329,11 @@ case "$redis_test_fix_status" in
   present:redis-8.6.8-defrag-page-size-stability|\
   applied:redis-8.8.4-defrag-page-size-stability|\
   present:redis-8.8.4-defrag-page-size-stability|\
+  applied:redis-8.8.5-defrag-and-test-stability|\
+  present:redis-8.8.5-defrag-and-test-stability|\
   applied:redis-8.10.3-defrag-page-size-stability|\
+  applied:redis-8.10.4-defrag-and-test-stability|\
+  present:redis-8.10.4-defrag-and-test-stability|\
   present:redis-8.10.3-defrag-page-size-stability) ;;
   applied:5400b6ac65d59c6c11c119cfcb547ed0d74a9c8a|\
   present:5400b6ac65d59c6c11c119cfcb547ed0d74a9c8a|\
@@ -379,6 +364,26 @@ case "$redis_test_fix_status" in
     ;;
 esac
 validate_build_info_value UPSTREAM_TEST_FIX "$redis_test_fix_status"
+
+# A build host may use 4 KiB pages while the ARM64 runtime uses 64 KiB.
+# Pin the allocator page size in the fresh source tree, including recursive make.
+make_args=(BUILD_TLS=no)
+if [[ "$PACKAGE_ARCH" == arm64 ]]; then
+  make_args+=(JEMALLOC_CONFIGURE_OPTS=--with-lg-page=16)
+fi
+
+if [[ -x scripts/build.sh ]]; then
+  # Redis 8.10+ builds bundled modules by default. This backend intentionally
+  # publishes the stable core profile; a full profile needs a separate variant
+  # and pinned Rust/LLVM/CMake dependency chain.
+  make -j"$(nproc)" build redis "${make_args[@]}"
+else
+  make -j"$(nproc)" "${make_args[@]}"
+fi
+[[ -f ./runtest && -x ./runtest && ! -L ./runtest ]] || {
+  echo "Redis test runner must be a regular executable file." >&2
+  exit 1
+}
 test_command=(./runtest --clients 1 --timeout 1200)
 bash "$PROJECT_ROOT/scripts/run-test-with-one-retry.sh" "${test_command[@]}"
 

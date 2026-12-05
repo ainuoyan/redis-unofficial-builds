@@ -1,0 +1,49 @@
+diff --git a/tests/unit/memefficiency.tcl b/tests/unit/memefficiency.tcl
+--- a/tests/unit/memefficiency.tcl
++++ b/tests/unit/memefficiency.tcl
+@@ -1223,6 +1223,12 @@ run_solo {defrag} {
+                 $replica config set active-defrag-cycle-max 75
+                 $replica config set active-defrag-ignore-bytes 2mb
+
++                # Keep the same 512-page allowance as 2 MB on a 4 KB allocator.
++                # Larger pages retain more slab fragmentation even with no keys.
++                if {[string match {*jemalloc*} [s mem_allocator]]} {
++                    set ignore_bytes [expr {max(2 * 1024 * 1024, 512 * [$replica debug mallctl arenas.page])}]
++                    $replica config set active-defrag-ignore-bytes $ignore_bytes
++                }
+                 # add a mass of string keys
+                 set count 0
+                 for {set j 0} {$j < 500000} {incr j} {
+@@ -1271,4 +1277,4 @@ run_solo {defrag} {
+         }
+-    } {} {defrag external:skip tsan:skip debug_defrag:skip cluster}
++    } {} {defrag external:skip tsan:skip debug_defrag:skip cluster needs:debug}
+
+     start_cluster 1 0 {tags {"defrag external:skip tsan:skip debug_defrag:skip cluster needs:debug"} overrides {appendonly yes auto-aof-rewrite-percentage 0 save "" loglevel notice}} {
+diff --git a/tests/unit/hotkeys.tcl b/tests/unit/hotkeys.tcl
+--- a/tests/unit/hotkeys.tcl
++++ b/tests/unit/hotkeys.tcl
+@@ -343,4 +343,6 @@
+             # Biasing towards the 20 chosen keys when sending commands
+-            set total_commands 50000
++            # Aim for at least 500 samples at sparse sampling ratios.
++            # Keep the same hot-key assertions for all ratios.
++            set total_commands [expr {max(50000, 500 * $sample_ratio)}]
+             for {set i 0} {$i < $total_commands} {incr i} {
+                 set rand [expr {rand()}]
+diff --git a/tests/unit/type/list.tcl b/tests/unit/type/list.tcl
+--- a/tests/unit/type/list.tcl
++++ b/tests/unit/type/list.tcl
+@@ -2459,8 +2459,9 @@
+         # now unpause the writes
+         r client unpause
+ 
+-        # client should time-out
+-        wait_for_blocked_clients_count 0
++        # Poll beyond the one-second BLPOP deadline to allow timer scheduling.
++        # BLPOP itself still has a one-second timeout.
++        wait_for_blocked_clients_count 0 300 10
+-        
++
+         $rd close
+     }

@@ -472,6 +472,23 @@ jobs:
           echo "Selected assets complete: $release_complete"
           echo "Build required: $should_build"
 
+      - name: Preflight reviewed source patches
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          REDIS_VERSION: ${{ steps.resolve.outputs.version }}
+          SOURCE_SHA256: ${{ steps.resolve.outputs.source_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/redis-preflight-${REDIS_VERSION}.tar.gz"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5 \
+            --retry 3 --retry-connrefused --connect-timeout 20 --max-time 600 \
+            "https://download.redis.io/releases/redis-${REDIS_VERSION}.tar.gz" \
+            --output "$archive"
+          python3 scripts/release/preflight_source.py \
+            --archive "$archive" --sha256 "$SOURCE_SHA256" --version "$REDIS_VERSION"
+
   build:
     name: Build ${{ matrix.package_arch }}
     needs: prepare
@@ -490,7 +507,7 @@ jobs:
           set -euo pipefail
           # Mirrors can expose a newer compiler before its matching runtime RPMs.
           # Let the solver select a complete compatible set; missing deps still fail.
-          dnf -y --nobest install \
+          dnf -y --refresh --setopt=retries=3 --nobest install \
             binutils \
             curl \
             file \

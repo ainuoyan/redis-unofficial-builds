@@ -1,0 +1,48 @@
+diff --git a/tests/unit/memefficiency.tcl b/tests/unit/memefficiency.tcl
+--- a/tests/unit/memefficiency.tcl
++++ b/tests/unit/memefficiency.tcl
+@@ -1223,6 +1223,12 @@ run_solo {defrag} {
+                 $replica config set active-defrag-cycle-max 75
+                 $replica config set active-defrag-ignore-bytes 2mb
+
++                # Keep the same 512-page allowance as 2 MB on a 4 KB allocator.
++                # Larger pages retain more slab fragmentation even with no keys.
++                if {[string match {*jemalloc*} [s mem_allocator]]} {
++                    set ignore_bytes [expr {max(2 * 1024 * 1024, 512 * [$replica debug mallctl arenas.page])}]
++                    $replica config set active-defrag-ignore-bytes $ignore_bytes
++                }
+                 # add a mass of string keys
+                 set count 0
+                 for {set j 0} {$j < 500000} {incr j} {
+@@ -1271,4 +1277,4 @@ run_solo {defrag} {
+         }
+-    } {} {defrag external:skip tsan:skip debug_defrag:skip cluster}
++    } {} {defrag external:skip tsan:skip debug_defrag:skip cluster needs:debug}
+
+     start_cluster 1 0 {tags {"defrag external:skip tsan:skip debug_defrag:skip cluster needs:debug"} overrides {appendonly yes auto-aof-rewrite-percentage 0 save "" loglevel notice}} {
+diff --git a/tests/unit/hotkeys.tcl b/tests/unit/hotkeys.tcl
+--- a/tests/unit/hotkeys.tcl
++++ b/tests/unit/hotkeys.tcl
+@@ -251,7 +251,7 @@
+         r multi
+         # Send multiple commands to avoid <1us cpu for $key2 which we assert
+         # at end of test
+-        for {set i 0} {$i < 30} {incr i} {
++        for {set i 0} {$i < 300} {incr i} {
+             r set $key1 value1
+             r set $key2 value1
+             r set $key1 value2
+diff --git a/tests/unit/lazyfree.tcl b/tests/unit/lazyfree.tcl
+--- a/tests/unit/lazyfree.tcl
++++ b/tests/unit/lazyfree.tcl
+@@ -64,7 +64,8 @@
+         r unlink stream
+
+-        # make sure it was lazy freed
++        # The worker decrements pending before incrementing the freed count.
++        # Wait for both counters to reflect completion.
+         wait_for_condition 50 100 {
+-            [s lazyfree_pending_objects] == 0
++            [s lazyfree_pending_objects] == 0 && [s lazyfreed_objects] == 1
+         } else {
+             fail "lazyfree isn't done"
