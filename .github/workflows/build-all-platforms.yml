@@ -406,36 +406,16 @@ jobs:
                 --packaging-root "$GITHUB_WORKSPACE"
 
               attestation_identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/build-all-platforms.yml@refs/heads/${DEFAULT_BRANCH}"
-              verify_attestation() {
-                local asset="$1"
-                local predicate_type="$2"
-                local attempt
-                for attempt in 1 2 3; do
-                  if gh attestation verify "$asset" \
-                    --repo "$GITHUB_REPOSITORY" \
-                    --cert-identity "$attestation_identity" \
-                    --signer-digest "$release_revision" \
-                    --source-digest "$release_revision" \
-                    --source-ref "refs/heads/$DEFAULT_BRANCH" \
-                    --predicate-type "$predicate_type" \
-                    --deny-self-hosted-runners >/dev/null; then
-                    return 0
-                  fi
-                  (( attempt == 3 )) || sleep "$((attempt * 2))"
-                done
-                echo "Required attestation verification failed for $asset." >&2
-                return 1
-              }
-              for asset in "${expected_assets[@]}"; do
-                verify_attestation \
-                  "existing-release-assets/$asset" \
-                  https://slsa.dev/provenance/v1
-              done
-              for archive in existing-release-assets/*.tar.gz existing-release-assets/*.zip; do
-                verify_attestation \
-                  "$archive" \
-                  https://spdx.dev/Document/v2.3
-              done
+              python3 scripts/release/verify_attestations.py \
+                --asset-dir existing-release-assets \
+                --repo "$GITHUB_REPOSITORY" \
+                --cert-identity "$attestation_identity" \
+                --signer-digest "$release_revision" \
+                --source-digest "$release_revision" \
+                --source-ref "refs/heads/$DEFAULT_BRANCH" \
+                --deny-self-hosted-runners \
+                --attempts 3 \
+                --max-workers 6
               release_complete=true
             fi
           elif jq -e '.data.repository.ref != null' release-state.json >/dev/null; then
@@ -1075,33 +1055,16 @@ jobs:
             --packaging-root "$GITHUB_WORKSPACE"
 
           attestation_identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/build-all-platforms.yml@refs/heads/${DEFAULT_BRANCH}"
-          verify_attestation() {
-            local asset="$1"
-            local predicate_type="$2"
-            local attempt
-            for attempt in 1 2 3 4 5 6; do
-              if gh attestation verify "$asset" \
-                --repo "$GITHUB_REPOSITORY" \
-                --cert-identity "$attestation_identity" \
-                --signer-digest "$GITHUB_SHA" \
-                --source-digest "$GITHUB_SHA" \
-                --source-ref "refs/heads/$DEFAULT_BRANCH" \
-                --predicate-type "$predicate_type" \
-                --deny-self-hosted-runners >/dev/null; then
-                return 0
-              fi
-              (( attempt == 6 )) || sleep "$((attempt * 2))"
-            done
-            echo "Required attestation verification failed for $asset." >&2
-            return 1
-          }
-
-          for asset in release-assets/*; do
-            verify_attestation "$asset" https://slsa.dev/provenance/v1
-          done
-          for archive in release-assets/*.tar.gz release-assets/*.zip; do
-            verify_attestation "$archive" https://spdx.dev/Document/v2.3
-          done
+          python3 scripts/release/verify_attestations.py \
+            --asset-dir release-assets \
+            --repo "$GITHUB_REPOSITORY" \
+            --cert-identity "$attestation_identity" \
+            --signer-digest "$GITHUB_SHA" \
+            --source-digest "$GITHUB_SHA" \
+            --source-ref "refs/heads/$DEFAULT_BRANCH" \
+            --deny-self-hosted-runners \
+            --attempts 6 \
+            --max-workers 6
 
       - name: Prepare release notes
         env:
@@ -1360,34 +1323,16 @@ jobs:
             --packaging-root "$GITHUB_WORKSPACE"
 
           attestation_identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/build-all-platforms.yml@refs/heads/${DEFAULT_BRANCH}"
-          verify_downloaded_attestation() {
-            local asset="$1"
-            local predicate_type="$2"
-            local attempt
-            for attempt in 1 2 3; do
-              if gh attestation verify "$asset" \
-                --repo "$GITHUB_REPOSITORY" \
-                --cert-identity "$attestation_identity" \
-                --signer-digest "$GITHUB_SHA" \
-                --source-digest "$GITHUB_SHA" \
-                --source-ref "refs/heads/$DEFAULT_BRANCH" \
-                --predicate-type "$predicate_type" \
-                --deny-self-hosted-runners >/dev/null; then
-                return 0
-              fi
-              (( attempt == 3 )) || sleep "$((attempt * 2))"
-            done
-            echo "Release asset attestation verification failed for $asset." >&2
-            return 1
-          }
-          for asset in published-assets/*; do
-            verify_downloaded_attestation \
-              "$asset" https://slsa.dev/provenance/v1
-          done
-          for archive in published-assets/*.tar.gz published-assets/*.zip; do
-            verify_downloaded_attestation \
-              "$archive" https://spdx.dev/Document/v2.3
-          done
+          python3 scripts/release/verify_attestations.py \
+            --asset-dir published-assets \
+            --repo "$GITHUB_REPOSITORY" \
+            --cert-identity "$attestation_identity" \
+            --signer-digest "$GITHUB_SHA" \
+            --source-digest "$GITHUB_SHA" \
+            --source-ref "refs/heads/$DEFAULT_BRANCH" \
+            --deny-self-hosted-runners \
+            --attempts 3 \
+            --max-workers 6
 
           query_state pre-publish-state.json
           pre_publish_assets="$(
@@ -1487,11 +1432,13 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --packaging-revision "$GITHUB_SHA" \
             --packaging-root "$GITHUB_WORKSPACE"
-          for asset in published-readback-assets/*; do
-            verify_downloaded_attestation \
-              "$asset" https://slsa.dev/provenance/v1
-          done
-          for archive in published-readback-assets/*.tar.gz published-readback-assets/*.zip; do
-            verify_downloaded_attestation \
-              "$archive" https://spdx.dev/Document/v2.3
-          done
+          python3 scripts/release/verify_attestations.py \
+            --asset-dir published-readback-assets \
+            --repo "$GITHUB_REPOSITORY" \
+            --cert-identity "$attestation_identity" \
+            --signer-digest "$GITHUB_SHA" \
+            --source-digest "$GITHUB_SHA" \
+            --source-ref "refs/heads/$DEFAULT_BRANCH" \
+            --deny-self-hosted-runners \
+            --attempts 3 \
+            --max-workers 6
