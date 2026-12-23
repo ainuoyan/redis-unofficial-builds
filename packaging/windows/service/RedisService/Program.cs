@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace RedisUnofficial.Service;
 
@@ -131,16 +133,25 @@ internal static class Program
         process.ErrorDataReceived += (_, eventArgs) => LogRedisOutput("stderr", eventArgs.Data, settings.Password);
         process.StartInfo.ArgumentList.Add(
             Path.GetRelativePath(prefix, configPath).Replace('\\', '/'));
-        if (!process.Start())
-        {
-            throw new InvalidOperationException("Unable to start redis-server.exe.");
-        }
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
 
+        using ManualResetEventSlim processExited = new(false);
+        EventHandler onProcessExited = SubscribeProcessExit(process, processExited);
+        bool started = false;
         try
         {
-            if (!WaitForRedis(settings, process, TimeSpan.FromSeconds(60)))
+            if (!process.Start())
+            {
+                throw new InvalidOperationException("Unable to start redis-server.exe.");
+            }
+            started = true;
+            if (process.HasExited)
+            {
+                processExited.Set();
+            }
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            if (!WaitForRedis(settings, process, processExited, StopRequested, TimeSpan.FromSeconds(60)))
             {
                 if (process.HasExited)
                 {
@@ -156,20 +167,15 @@ internal static class Program
                 ServiceRunning,
                 ServiceAcceptStop | ServiceAcceptShutdown | ServiceAcceptPreshutdown);
 
-            while (!StopRequested.Wait(500))
-            {
-                if (process.HasExited)
-                {
-                    throw new InvalidOperationException($"redis-server.exe exited with code {process.ExitCode}.");
-                }
-            }
+            WaitForStopOrExit(process, processExited, StopRequested);
 
             ReportStatus(ServiceStopPending, acceptedControls: 0, waitHint: Settings.ShutdownTimeoutSeconds * 1000);
             StopChild(process, settings);
         }
         finally
         {
-            if (!process.HasExited)
+            process.Exited -= onProcessExited;
+            if (started && !process.HasExited)
             {
                 Log("Terminating the managed Redis process after service failure.");
                 process.Kill(entireProcessTree: true);
@@ -207,19 +213,178 @@ internal static class Program
         throw new InvalidOperationException("No configured Redis bind address is available on this machine.");
     }
 
-    private static bool WaitForRedis(Settings settings, Process process, TimeSpan timeout)
+    internal static EventHandler SubscribeProcessExit(Process process, ManualResetEventSlim processExited)
     {
-        Stopwatch timer = Stopwatch.StartNew();
-        while (timer.Elapsed < timeout && !process.HasExited && !StopRequested.IsSet)
+        EventHandler handler = (_, _) =>
         {
-            if (RunRedisCli(settings, "ping", out string output)
-                && output.Trim().Equals("PONG", StringComparison.Ordinal))
+            try
             {
-                Thread.Sleep(100);
-                return !process.HasExited;
+                processExited.Set();
             }
-            Thread.Sleep(500);
+            catch (ObjectDisposedException)
+            {
+                // Ignore late Exited callbacks racing with cleanup.
+            }
+        };
+        process.Exited += handler;
+        return handler;
+    }
+
+    internal static void WaitForStopOrExit(
+        Process process,
+        ManualResetEventSlim processExited,
+        ManualResetEventSlim stopRequested)
+    {
+        if (process.HasExited)
+        {
+            processExited.Set();
         }
+        WaitHandle.WaitAny([stopRequested.WaitHandle, processExited.WaitHandle]);
+        if (!stopRequested.IsSet && process.HasExited)
+        {
+            throw new InvalidOperationException($"redis-server.exe exited with code {process.ExitCode}.");
+        }
+    }
+
+    internal static bool ProbeRedis(Settings settings, TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        using CancellationTokenSource cts = new(timeout);
+        TcpClient? client = null;
+        try
+        {
+            if (IPAddress.TryParse(settings.BindAddress, out IPAddress? address))
+            {
+                client = new TcpClient(address.AddressFamily);
+                client.ConnectAsync(address, settings.Port, cts.Token).AsTask().GetAwaiter().GetResult();
+            }
+            else
+            {
+                client = new TcpClient();
+                client.ConnectAsync(settings.BindAddress, settings.Port, cts.Token).AsTask().GetAwaiter().GetResult();
+            }
+
+            client.NoDelay = true;
+            using NetworkStream stream = client.GetStream();
+
+            if (settings.Password is not null)
+            {
+                byte[] authCommand = BuildRespCommand("AUTH", settings.Password);
+                stream.WriteAsync(authCommand, cts.Token).AsTask().GetAwaiter().GetResult();
+                string? authReply = ReadRespLine(stream, cts.Token);
+                if (!string.Equals(authReply, "+OK\r\n", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            byte[] pingCommand = BuildRespCommand("PING");
+            stream.WriteAsync(pingCommand, cts.Token).AsTask().GetAwaiter().GetResult();
+            string? pingReply = ReadRespLine(stream, cts.Token);
+            return string.Equals(pingReply, "+PONG\r\n", StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is SocketException or IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            client?.Dispose();
+        }
+    }
+
+    private static byte[] BuildRespCommand(params string[] arguments)
+    {
+        using MemoryStream stream = new();
+        byte[] header = Encoding.ASCII.GetBytes($"*{arguments.Length.ToString(CultureInfo.InvariantCulture)}\r\n");
+        stream.Write(header);
+        foreach (string argument in arguments)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(argument);
+            byte[] lengthPrefix = Encoding.ASCII.GetBytes($"${payload.Length.ToString(CultureInfo.InvariantCulture)}\r\n");
+            stream.Write(lengthPrefix);
+            stream.Write(payload);
+            stream.Write("\r\n"u8);
+        }
+        return stream.ToArray();
+    }
+
+    private static string? ReadRespLine(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        const int MaxLineBytes = 1024;
+        byte[] buffer = new byte[MaxLineBytes];
+        byte[] singleByte = new byte[1];
+        int count = 0;
+
+        while (count < MaxLineBytes)
+        {
+            int read = stream.ReadAsync(singleByte.AsMemory(0, 1), cancellationToken).AsTask().GetAwaiter().GetResult();
+            if (read == 0)
+            {
+                return null;
+            }
+            byte current = singleByte[0];
+            buffer[count++] = current;
+            if (count >= 2 && buffer[count - 2] == (byte)'\r' && current == (byte)'\n')
+            {
+                return Encoding.UTF8.GetString(buffer, 0, count);
+            }
+        }
+
+        return null;
+    }
+
+    internal static bool WaitForRedis(
+        Settings settings,
+        Process? process,
+        ManualResetEventSlim processExited,
+        ManualResetEventSlim stopRequested,
+        TimeSpan timeout)
+    {
+        const int InitialBackoffMs = 25;
+        const int MaxBackoffMs = 250;
+        const int MaxProbeTimeoutMs = 2_000;
+
+        Stopwatch timer = Stopwatch.StartNew();
+        int backoffMs = InitialBackoffMs;
+        WaitHandle[] waitHandles = [stopRequested.WaitHandle, processExited.WaitHandle];
+
+        while (timer.Elapsed < timeout && !stopRequested.IsSet && !(process?.HasExited ?? false) && !processExited.IsSet)
+        {
+            TimeSpan remaining = timeout - timer.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            TimeSpan probeTimeout = remaining < TimeSpan.FromMilliseconds(MaxProbeTimeoutMs)
+                ? remaining
+                : TimeSpan.FromMilliseconds(MaxProbeTimeoutMs);
+
+            if (ProbeRedis(settings, probeTimeout))
+            {
+                return !(process?.HasExited ?? false) && !processExited.IsSet && !stopRequested.IsSet;
+            }
+
+            remaining = timeout - timer.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            int waitMs = (int)Math.Min(backoffMs, Math.Ceiling(remaining.TotalMilliseconds));
+            if (waitMs > 0 && WaitHandle.WaitAny(waitHandles, waitMs) != WaitHandle.WaitTimeout)
+            {
+                return false;
+            }
+
+            backoffMs = Math.Min(backoffMs * 2, MaxBackoffMs);
+        }
+
         return false;
     }
 
