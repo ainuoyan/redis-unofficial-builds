@@ -1,8 +1,11 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Channels;
 
 namespace RedisUnofficial.Service;
 
@@ -23,9 +26,9 @@ internal static class Program
     private const int FailedServiceControllerConnect = 1063;
 
     private static readonly ManualResetEventSlim StopRequested = new(false);
-    private static readonly object LogLock = new();
     private static readonly ServiceMainDelegate ServiceMainCallback = ServiceMain;
     private static readonly HandlerExDelegate HandlerCallback = Handler;
+    private static ServiceLogWriter? _logWriter;
     private static IntPtr _statusHandle;
     private static uint _checkpoint;
 
@@ -91,10 +94,12 @@ internal static class Program
         {
             RunService();
             ReportStatus(ServiceStopped, acceptedControls: 0, win32ExitCode: 0);
+            DisposeLogWriter();
         }
         catch (Exception exception)
         {
             Log($"Service failure: {exception}");
+            DisposeLogWriter();
             // A fatal wrapper or child-process failure must terminate without
             // reporting a clean SERVICE_STOPPED state so SCM recovery runs.
             Environment.Exit(1);
@@ -175,6 +180,7 @@ internal static class Program
                 process.Kill(entireProcessTree: true);
                 process.WaitForExit(10_000);
             }
+            DisposeLogWriter();
         }
     }
 
@@ -324,18 +330,36 @@ internal static class Program
         return path;
     }
 
+    private static string DefaultLogPath() => Path.Combine(PrefixPath(), "log", "service-wrapper.log");
+
+    private static ServiceLogWriter GetOrCreateLogWriter()
+    {
+        ServiceLogWriter? existing = Volatile.Read(ref _logWriter);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        ServiceLogWriter created = new(DefaultLogPath());
+        ServiceLogWriter? winner = Interlocked.CompareExchange(ref _logWriter, created, null);
+        if (winner is not null)
+        {
+            created.Dispose();
+            return winner;
+        }
+        return created;
+    }
+
+    private static void DisposeLogWriter()
+    {
+        Interlocked.Exchange(ref _logWriter, null)?.Dispose();
+    }
+
     private static void Log(string message)
     {
         try
         {
-            lock (LogLock)
-            {
-                string logDirectory = Path.Combine(PrefixPath(), "log");
-                Directory.CreateDirectory(logDirectory);
-                File.AppendAllText(
-                    Path.Combine(logDirectory, "service-wrapper.log"),
-                    $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}");
-            }
+            GetOrCreateLogWriter().Enqueue(message);
         }
         catch
         {
@@ -343,11 +367,19 @@ internal static class Program
         }
     }
 
-    private static void LogRedisOutput(string stream, string? line, string? password)
+    internal static void LogRedisOutput(string stream, string? line, string? password)
     {
         if (!string.IsNullOrEmpty(line))
         {
             Log($"redis {stream}: {(string.IsNullOrEmpty(password) ? line : line.Replace(password, "[redacted]", StringComparison.Ordinal))}");
+        }
+    }
+
+    internal static void LogRedisOutput(string stream, string? line, string? password, ServiceLogWriter writer)
+    {
+        if (!string.IsNullOrEmpty(line))
+        {
+            writer.Enqueue($"redis {stream}: {(string.IsNullOrEmpty(password) ? line : line.Replace(password, "[redacted]", StringComparison.Ordinal))}");
         }
     }
 
@@ -412,4 +444,190 @@ internal static class Program
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetServiceStatus(IntPtr statusHandle, ref ServiceStatus serviceStatus);
+}
+
+internal sealed class ServiceLogWriter : IDisposable
+{
+    internal const int DefaultCapacity = 4096;
+    internal static readonly TimeSpan DefaultDisposeTimeout = TimeSpan.FromSeconds(2);
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly string _logPath;
+    private readonly TimeSpan _disposeTimeout;
+    private readonly Func<string, StreamWriter>? _writerFactory;
+    private readonly Channel<string> _channel;
+    private readonly Task _drainTask;
+    private StreamWriter? _writer;
+    private int _openCount;
+    private int _disposed;
+
+    internal ServiceLogWriter(
+        string logPath,
+        int capacity = DefaultCapacity,
+        TimeSpan? disposeTimeout = null,
+        Func<string, StreamWriter>? writerFactory = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        _logPath = logPath;
+        _disposeTimeout = disposeTimeout ?? DefaultDisposeTimeout;
+        _writerFactory = writerFactory;
+        _channel = Channel.CreateBounded<string>(new BoundedChannelOptions(capacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false,
+        });
+        _drainTask = Task.Run(DrainAsync);
+    }
+
+    internal int OpenCount => Volatile.Read(ref _openCount);
+
+    internal bool Enqueue(string message)
+    {
+        string formatted = $"{DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)} {message}";
+        return _channel.Writer.TryWrite(formatted);
+    }
+
+    private async Task DrainAsync()
+    {
+        try
+        {
+            while (await _channel.Reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                bool wroteAny = false;
+                bool openFailed = false;
+                while (_channel.Reader.TryRead(out string? line))
+                {
+                    if (openFailed)
+                    {
+                        continue;
+                    }
+
+                    StreamWriter? writer;
+                    try
+                    {
+                        if (!wroteAny && _writer is not null && _writerFactory is null && !File.Exists(_logPath))
+                        {
+                            ResetWriter();
+                        }
+                        writer = EnsureWriter();
+                    }
+                    catch
+                    {
+                        ResetWriter();
+                        wroteAny = false;
+                        openFailed = true;
+                        continue;
+                    }
+
+                    try
+                    {
+                        writer.WriteLine(line);
+                        wroteAny = true;
+                    }
+                    catch
+                    {
+                        ResetWriter();
+                        wroteAny = false;
+                    }
+                }
+
+                if (wroteAny && _writer is not null)
+                {
+                    try
+                    {
+                        _writer.Flush();
+                    }
+                    catch
+                    {
+                        ResetWriter();
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Logging must never crash the service.
+        }
+        finally
+        {
+            ResetWriter();
+        }
+    }
+
+    private StreamWriter EnsureWriter()
+    {
+        if (_writer is not null)
+        {
+            return _writer;
+        }
+
+        if (_writerFactory is not null)
+        {
+            _writer = _writerFactory(_logPath);
+            Interlocked.Increment(ref _openCount);
+            return _writer;
+        }
+
+        string? directory = Path.GetDirectoryName(_logPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        FileStream stream = new(
+            _logPath,
+            FileMode.Append,
+            FileAccess.Write,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 4096,
+            FileOptions.None);
+        try
+        {
+            _writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 4096, leaveOpen: false);
+            Interlocked.Increment(ref _openCount);
+            return _writer;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    private void ResetWriter()
+    {
+        StreamWriter? writer = _writer;
+        _writer = null;
+        if (writer is not null)
+        {
+            try
+            {
+                writer.Dispose();
+            }
+            catch
+            {
+                // Ignore errors while closing a broken writer.
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _channel.Writer.TryComplete();
+        try
+        {
+            _drainTask.Wait(_disposeTimeout);
+        }
+        catch
+        {
+            // Never block or throw during shutdown.
+        }
+    }
 }

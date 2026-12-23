@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -179,7 +180,254 @@ internal static class WindowsServiceTests
                         Equal(16379, RedisConfiguration.Load(root).Port));
                 }
                 finally { CultureInfo.CurrentCulture = previous; }
-            })
+            }),
+            ("service log writer preserves order and UTC ISO-8601 format", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using (ServiceLogWriter unused = new(logPath))
+                {
+                    Equal(false, File.Exists(logPath));
+                    Equal(0, unused.OpenCount);
+                }
+                Equal(false, File.Exists(logPath));
+
+                using (ServiceLogWriter writer = new(logPath))
+                {
+                    for (int i = 0; i < 50; i++)
+                    {
+                        Equal(true, writer.Enqueue($"line-{i}"));
+                    }
+                }
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(50, lines.Length);
+                for (int i = 0; i < 50; i++)
+                {
+                    int space = lines[i].IndexOf(' ');
+                    Equal(true, space > 0);
+                    string timestamp = lines[i][..space];
+                    string message = lines[i][(space + 1)..];
+                    Equal(true, DateTimeOffset.TryParseExact(
+                        timestamp,
+                        "O",
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind,
+                        out DateTimeOffset parsed));
+                    Equal(TimeSpan.Zero, parsed.Offset);
+                    Equal($"line-{i}", message);
+                }
+            })),
+            ("service log writer handles concurrent stdout and stderr logging", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                const int perStream = 500;
+                int openCount;
+                using (ServiceLogWriter writer = new(logPath, capacity: 4096))
+                {
+                    Task stdoutTask = Task.Run(() =>
+                    {
+                        for (int i = 0; i < perStream; i++)
+                            ServiceProgram.LogRedisOutput("stdout", $"out-{i}", password: null, writer);
+                    });
+                    Task stderrTask = Task.Run(() =>
+                    {
+                        for (int i = 0; i < perStream; i++)
+                            ServiceProgram.LogRedisOutput("stderr", $"err-{i}", password: null, writer);
+                    });
+                    Task.WaitAll(stdoutTask, stderrTask);
+                    writer.Dispose();
+                    openCount = writer.OpenCount;
+                }
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(perStream * 2, lines.Length);
+                Equal(1, openCount);
+                int stdoutCount = lines.Count(line => line.Contains(" redis stdout: out-", StringComparison.Ordinal));
+                int stderrCount = lines.Count(line => line.Contains(" redis stderr: err-", StringComparison.Ordinal));
+                Equal(perStream, stdoutCount);
+                Equal(perStream, stderrCount);
+            })),
+            ("service log writer redacts passwords and ignores empty lines", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using (ServiceLogWriter writer = new(logPath))
+                {
+                    ServiceProgram.LogRedisOutput("stdout", null, "super-secret", writer);
+                    ServiceProgram.LogRedisOutput("stdout", "", "super-secret", writer);
+                    ServiceProgram.LogRedisOutput("stdout", "AUTH super-secret ok super-secret", "super-secret", writer);
+                    ServiceProgram.LogRedisOutput("stderr", "plain message", null, writer);
+                }
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(2, lines.Length);
+                Equal(false, lines[0].Contains("super-secret", StringComparison.Ordinal));
+                Equal(true, lines[0].EndsWith(" redis stdout: AUTH [redacted] ok [redacted]", StringComparison.Ordinal));
+                Equal(true, lines[1].EndsWith(" redis stderr: plain message", StringComparison.Ordinal));
+            })),
+            ("service log writer drops oldest entries when bounded queue overflows", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using ManualResetEventSlim consumerStarted = new(false);
+                using ManualResetEventSlim releaseConsumer = new(false);
+                using ServiceLogWriter writer = new(
+                    logPath,
+                    capacity: 4,
+                    writerFactory: path =>
+                    {
+                        consumerStarted.Set();
+                        releaseConsumer.Wait(TimeSpan.FromSeconds(5));
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        FileStream stream = new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                        return new StreamWriter(stream, new UTF8Encoding(false));
+                    });
+
+                Equal(true, writer.Enqueue("trigger-0"));
+                Equal(true, consumerStarted.Wait(TimeSpan.FromSeconds(5)));
+
+                for (int i = 1; i <= 20; i++)
+                {
+                    Equal(true, writer.Enqueue($"msg-{i}"));
+                }
+
+                releaseConsumer.Set();
+                writer.Dispose();
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(5, lines.Length); // trigger-0 + newest 4 entries (msg-17..msg-20)
+                Equal(true, lines[0].EndsWith(" trigger-0", StringComparison.Ordinal));
+                Equal(true, lines[1].EndsWith(" msg-17", StringComparison.Ordinal));
+                Equal(true, lines[4].EndsWith(" msg-20", StringComparison.Ordinal));
+            })),
+            ("service log writer flushes cleanly on dispose and honors shutdown timeout", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                ServiceLogWriter writer = new(logPath);
+                for (int i = 0; i < 100; i++)
+                {
+                    Equal(true, writer.Enqueue($"flush-{i}"));
+                }
+                writer.Dispose();
+                writer.Dispose(); // Idempotent dispose.
+                Equal(100, File.ReadAllLines(logPath).Length);
+                Equal(false, writer.Enqueue("after-dispose"));
+
+                using ManualResetEventSlim stallStarted = new(false);
+                using ManualResetEventSlim releaseStall = new(false);
+                ServiceLogWriter stalled = new(
+                    Path.Combine(root, "log", "stalled.log"),
+                    disposeTimeout: TimeSpan.FromMilliseconds(150),
+                    writerFactory: _ =>
+                    {
+                        stallStarted.Set();
+                        releaseStall.Wait(TimeSpan.FromSeconds(5));
+                        return new StreamWriter(Stream.Null);
+                    });
+                try
+                {
+                    Equal(true, stalled.Enqueue("stalled-line"));
+                    Equal(true, stallStarted.Wait(TimeSpan.FromSeconds(5)));
+                    Stopwatch sw = Stopwatch.StartNew();
+                    stalled.Dispose();
+                    sw.Stop();
+                    Equal(true, sw.Elapsed < TimeSpan.FromSeconds(2));
+                }
+                finally
+                {
+                    releaseStall.Set();
+                }
+            })),
+            ("service log writer recovers after external file deletion and write failures", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using (ServiceLogWriter writer = new(logPath))
+                {
+                    Equal(true, writer.Enqueue("before-delete"));
+                    WaitUntil(() => File.Exists(logPath) && File.ReadAllText(logPath).Contains("before-delete", StringComparison.Ordinal));
+                    File.Delete(logPath);
+                    Equal(false, File.Exists(logPath));
+
+                    Equal(true, writer.Enqueue("after-delete"));
+                    writer.Dispose();
+                    Equal(true, writer.OpenCount >= 2);
+                }
+
+                string[] recreated = File.ReadAllLines(logPath);
+                Equal(1, recreated.Length);
+                Equal(true, recreated[0].EndsWith(" after-delete", StringComparison.Ordinal));
+
+                // Write failure recovery: broken writer is disposed and reopened lazily.
+                string recoveryPath = Path.Combine(root, "log", "recovery.log");
+                int attempts = 0;
+                bool brokenDisposed = false;
+                using (ServiceLogWriter recoveryWriter = new(
+                    recoveryPath,
+                    writerFactory: path =>
+                    {
+                        if (Interlocked.Increment(ref attempts) == 1)
+                        {
+                            return new StreamWriter(new FailingWriteStream(() => brokenDisposed = true));
+                        }
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        FileStream stream = new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                        return new StreamWriter(stream, new UTF8Encoding(false));
+                    }))
+                {
+                    Equal(true, recoveryWriter.Enqueue("fail-first"));
+                    WaitUntil(() => brokenDisposed);
+                    Equal(true, recoveryWriter.Enqueue("succeed-second"));
+                    recoveryWriter.Dispose();
+                    Equal(2, recoveryWriter.OpenCount);
+                }
+
+                string[] recovered = File.ReadAllLines(recoveryPath);
+                Equal(1, recovered.Length);
+                Equal(true, recovered[0].EndsWith(" succeed-second", StringComparison.Ordinal));
+            })),
+            ("service log writer burst benchmark for 10000 lines", () => WithTempDir(root =>
+            {
+                const int lineCount = 10_000;
+                string syncDir = Path.Combine(root, "sync-log");
+                string syncPath = Path.Combine(syncDir, "service-wrapper.log");
+                object syncLock = new();
+
+                Stopwatch syncSw = Stopwatch.StartNew();
+                for (int i = 0; i < lineCount; i++)
+                {
+                    lock (syncLock)
+                    {
+                        Directory.CreateDirectory(syncDir);
+                        File.AppendAllText(
+                            syncPath,
+                            $"{DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)} redis stdout: burst-line-{i}{Environment.NewLine}");
+                    }
+                }
+                syncSw.Stop();
+
+                string bufferedPath = Path.Combine(root, "buffered-log", "service-wrapper.log");
+                int openCount;
+                Stopwatch enqueueSw = Stopwatch.StartNew();
+                Stopwatch bufferedTotalSw = Stopwatch.StartNew();
+                using (ServiceLogWriter writer = new(bufferedPath, capacity: 16_384))
+                {
+                    for (int i = 0; i < lineCount; i++)
+                    {
+                        ServiceProgram.LogRedisOutput("stdout", $"burst-line-{i}", password: null, writer);
+                    }
+                    enqueueSw.Stop();
+                    writer.Dispose();
+                    bufferedTotalSw.Stop();
+                    openCount = writer.OpenCount;
+                }
+
+                Equal(lineCount, File.ReadAllLines(syncPath).Length);
+                Equal(lineCount, File.ReadAllLines(bufferedPath).Length);
+                Equal(1, openCount);
+                Equal(true, enqueueSw.Elapsed < syncSw.Elapsed);
+                Equal(true, bufferedTotalSw.Elapsed < syncSw.Elapsed);
+                Console.WriteLine(
+                    $"  [benchmark 10k lines] sync(10000 opens)={syncSw.Elapsed.TotalMilliseconds:F1}ms, " +
+                    $"buffered(1 open) enqueue={enqueueSw.Elapsed.TotalMilliseconds:F1}ms total={bufferedTotalSw.Elapsed.TotalMilliseconds:F1}ms");
+            }))
         ];
         int failures = 0;
         foreach ((string name, Action test) in tests)
@@ -189,6 +437,43 @@ internal static class WindowsServiceTests
         }
         Console.WriteLine($"Windows service tests: {tests.Length - failures} passed, {failures} failed.");
         return failures == 0 ? 0 : 1;
+    }
+
+    private static void WithTempDir(Action<string> test)
+    {
+        string root = Directory.CreateTempSubdirectory("redis-wrapper-log-test-").FullName;
+        try { test(root); }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void WaitUntil(Func<bool> condition, int timeoutMs = 5000)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (condition()) return;
+            Thread.Sleep(10);
+        }
+        throw new Exception("Timed out waiting for condition.");
+    }
+
+    private sealed class FailingWriteStream(Action onDispose) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() => throw new IOException("Simulated disk failure on flush.");
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new IOException("Simulated disk failure on write.");
+        protected override void Dispose(bool disposing)
+        {
+            onDispose();
+            base.Dispose(disposing);
+        }
     }
 
     private static void WithConfig(string config, Action<string> test)
