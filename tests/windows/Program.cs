@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -179,6 +180,480 @@ internal static class WindowsServiceTests
                         Equal(16379, RedisConfiguration.Load(root).Port));
                 }
                 finally { CultureInfo.CurrentCulture = previous; }
+            }),
+            ("service log writer preserves order and UTC ISO-8601 format", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using (ServiceLogWriter unused = new(logPath))
+                {
+                    Equal(false, File.Exists(logPath));
+                    Equal(0, unused.OpenCount);
+                }
+                Equal(false, File.Exists(logPath));
+
+                using (ServiceLogWriter writer = new(logPath))
+                {
+                    for (int i = 0; i < 50; i++)
+                    {
+                        Equal(true, writer.Enqueue($"line-{i}"));
+                    }
+                }
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(50, lines.Length);
+                for (int i = 0; i < 50; i++)
+                {
+                    int space = lines[i].IndexOf(' ');
+                    Equal(true, space > 0);
+                    string timestamp = lines[i][..space];
+                    string message = lines[i][(space + 1)..];
+                    Equal(true, DateTimeOffset.TryParseExact(
+                        timestamp,
+                        "O",
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind,
+                        out DateTimeOffset parsed));
+                    Equal(TimeSpan.Zero, parsed.Offset);
+                    Equal($"line-{i}", message);
+                }
+            })),
+            ("service log writer handles concurrent stdout and stderr logging", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                const int perStream = 500;
+                int openCount;
+                using (ServiceLogWriter writer = new(logPath, capacity: 4096))
+                {
+                    Task stdoutTask = Task.Run(() =>
+                    {
+                        for (int i = 0; i < perStream; i++)
+                            ServiceProgram.LogRedisOutput("stdout", $"out-{i}", password: null, writer);
+                    });
+                    Task stderrTask = Task.Run(() =>
+                    {
+                        for (int i = 0; i < perStream; i++)
+                            ServiceProgram.LogRedisOutput("stderr", $"err-{i}", password: null, writer);
+                    });
+                    Task.WaitAll(stdoutTask, stderrTask);
+                    writer.Dispose();
+                    openCount = writer.OpenCount;
+                }
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(perStream * 2, lines.Length);
+                Equal(1, openCount);
+                int stdoutCount = lines.Count(line => line.Contains(" redis stdout: out-", StringComparison.Ordinal));
+                int stderrCount = lines.Count(line => line.Contains(" redis stderr: err-", StringComparison.Ordinal));
+                Equal(perStream, stdoutCount);
+                Equal(perStream, stderrCount);
+            })),
+            ("service log writer redacts passwords and ignores empty lines", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using (ServiceLogWriter writer = new(logPath))
+                {
+                    ServiceProgram.LogRedisOutput("stdout", null, "super-secret", writer);
+                    ServiceProgram.LogRedisOutput("stdout", "", "super-secret", writer);
+                    ServiceProgram.LogRedisOutput("stdout", "AUTH super-secret ok super-secret", "super-secret", writer);
+                    ServiceProgram.LogRedisOutput("stderr", "plain message", null, writer);
+                }
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(2, lines.Length);
+                Equal(false, lines[0].Contains("super-secret", StringComparison.Ordinal));
+                Equal(true, lines[0].EndsWith(" redis stdout: AUTH [redacted] ok [redacted]", StringComparison.Ordinal));
+                Equal(true, lines[1].EndsWith(" redis stderr: plain message", StringComparison.Ordinal));
+            })),
+            ("service log writer drops oldest entries when bounded queue overflows", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using ManualResetEventSlim consumerStarted = new(false);
+                using ManualResetEventSlim releaseConsumer = new(false);
+                using ServiceLogWriter writer = new(
+                    logPath,
+                    capacity: 4,
+                    writerFactory: path =>
+                    {
+                        consumerStarted.Set();
+                        releaseConsumer.Wait(TimeSpan.FromSeconds(5));
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        FileStream stream = new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                        return new StreamWriter(stream, new UTF8Encoding(false));
+                    });
+
+                Equal(true, writer.Enqueue("trigger-0"));
+                Equal(true, consumerStarted.Wait(TimeSpan.FromSeconds(5)));
+
+                for (int i = 1; i <= 20; i++)
+                {
+                    Equal(true, writer.Enqueue($"msg-{i}"));
+                }
+
+                releaseConsumer.Set();
+                writer.Dispose();
+
+                string[] lines = File.ReadAllLines(logPath);
+                Equal(5, lines.Length); // trigger-0 + newest 4 entries (msg-17..msg-20)
+                Equal(true, lines[0].EndsWith(" trigger-0", StringComparison.Ordinal));
+                Equal(true, lines[1].EndsWith(" msg-17", StringComparison.Ordinal));
+                Equal(true, lines[4].EndsWith(" msg-20", StringComparison.Ordinal));
+            })),
+            ("service log writer flushes cleanly on dispose and honors shutdown timeout", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                ServiceLogWriter writer = new(logPath);
+                for (int i = 0; i < 100; i++)
+                {
+                    Equal(true, writer.Enqueue($"flush-{i}"));
+                }
+                writer.Dispose();
+                writer.Dispose(); // Idempotent dispose.
+                Equal(100, File.ReadAllLines(logPath).Length);
+                Equal(false, writer.Enqueue("after-dispose"));
+
+                using ManualResetEventSlim stallStarted = new(false);
+                using ManualResetEventSlim releaseStall = new(false);
+                ServiceLogWriter stalled = new(
+                    Path.Combine(root, "log", "stalled.log"),
+                    disposeTimeout: TimeSpan.FromMilliseconds(150),
+                    writerFactory: _ =>
+                    {
+                        stallStarted.Set();
+                        releaseStall.Wait(TimeSpan.FromSeconds(5));
+                        return new StreamWriter(Stream.Null);
+                    });
+                try
+                {
+                    Equal(true, stalled.Enqueue("stalled-line"));
+                    Equal(true, stallStarted.Wait(TimeSpan.FromSeconds(5)));
+                    Stopwatch sw = Stopwatch.StartNew();
+                    stalled.Dispose();
+                    sw.Stop();
+                    Equal(true, sw.Elapsed < TimeSpan.FromSeconds(2));
+                }
+                finally
+                {
+                    releaseStall.Set();
+                }
+            })),
+            ("service log writer recovers after external file deletion and write failures", () => WithTempDir(root =>
+            {
+                string logPath = Path.Combine(root, "log", "service-wrapper.log");
+                using (ServiceLogWriter writer = new(logPath))
+                {
+                    Equal(true, writer.Enqueue("before-delete"));
+                    WaitUntil(() => File.Exists(logPath) && File.ReadAllText(logPath).Contains("before-delete", StringComparison.Ordinal));
+                    File.Delete(logPath);
+                    Equal(false, File.Exists(logPath));
+
+                    Equal(true, writer.Enqueue("after-delete"));
+                    writer.Dispose();
+                    Equal(true, writer.OpenCount >= 2);
+                }
+
+                string[] recreated = File.ReadAllLines(logPath);
+                Equal(1, recreated.Length);
+                Equal(true, recreated[0].EndsWith(" after-delete", StringComparison.Ordinal));
+
+                // Write failure recovery: broken writer is disposed and reopened lazily.
+                string recoveryPath = Path.Combine(root, "log", "recovery.log");
+                int attempts = 0;
+                bool brokenDisposed = false;
+                using (ServiceLogWriter recoveryWriter = new(
+                    recoveryPath,
+                    writerFactory: path =>
+                    {
+                        if (Interlocked.Increment(ref attempts) == 1)
+                        {
+                            return new StreamWriter(new FailingWriteStream(() => brokenDisposed = true));
+                        }
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        FileStream stream = new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                        return new StreamWriter(stream, new UTF8Encoding(false));
+                    }))
+                {
+                    Equal(true, recoveryWriter.Enqueue("fail-first"));
+                    WaitUntil(() => brokenDisposed);
+                    Equal(true, recoveryWriter.Enqueue("succeed-second"));
+                    recoveryWriter.Dispose();
+                    Equal(2, recoveryWriter.OpenCount);
+                }
+
+                string[] recovered = File.ReadAllLines(recoveryPath);
+                Equal(1, recovered.Length);
+                Equal(true, recovered[0].EndsWith(" succeed-second", StringComparison.Ordinal));
+            })),
+            ("service log writer burst benchmark for 10000 lines", () => WithTempDir(root =>
+            {
+                const int lineCount = 10_000;
+                string syncDir = Path.Combine(root, "sync-log");
+                string syncPath = Path.Combine(syncDir, "service-wrapper.log");
+                object syncLock = new();
+
+                Stopwatch syncSw = Stopwatch.StartNew();
+                for (int i = 0; i < lineCount; i++)
+                {
+                    lock (syncLock)
+                    {
+                        Directory.CreateDirectory(syncDir);
+                        File.AppendAllText(
+                            syncPath,
+                            $"{DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)} redis stdout: burst-line-{i}{Environment.NewLine}");
+                    }
+                }
+                syncSw.Stop();
+
+                string bufferedPath = Path.Combine(root, "buffered-log", "service-wrapper.log");
+                int openCount;
+                Stopwatch enqueueSw = Stopwatch.StartNew();
+                Stopwatch bufferedTotalSw = Stopwatch.StartNew();
+                using (ServiceLogWriter writer = new(bufferedPath, capacity: 16_384))
+                {
+                    for (int i = 0; i < lineCount; i++)
+                    {
+                        ServiceProgram.LogRedisOutput("stdout", $"burst-line-{i}", password: null, writer);
+                    }
+                    enqueueSw.Stop();
+                    writer.Dispose();
+                    bufferedTotalSw.Stop();
+                    openCount = writer.OpenCount;
+                }
+
+                Equal(lineCount, File.ReadAllLines(syncPath).Length);
+                Equal(lineCount, File.ReadAllLines(bufferedPath).Length);
+                Equal(1, openCount);
+                Equal(true, enqueueSw.Elapsed < syncSw.Elapsed);
+                Equal(true, bufferedTotalSw.Elapsed < syncSw.Elapsed);
+                Console.WriteLine(
+                    $"  [benchmark 10k lines] sync(10000 opens)={syncSw.Elapsed.TotalMilliseconds:F1}ms, " +
+                    $"buffered(1 open) enqueue={enqueueSw.Elapsed.TotalMilliseconds:F1}ms total={bufferedTotalSw.Elapsed.TotalMilliseconds:F1}ms");
+            })),
+            ("TCP probe unauthenticated PING", () =>
+            {
+                string[]? received = null;
+                WithMockRedisServer(1, (stream, _) =>
+                {
+                    received = ReadRespCommand(stream);
+                    WriteAscii(stream, "+PONG\r\n");
+                }, port =>
+                {
+                    ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", port, null);
+                    Equal(true, ServiceProgram.ProbeRedis(settings, TimeSpan.FromSeconds(2)));
+                });
+                Equal(true, received is ["PING"]);
+            }),
+            ("TCP probe authenticated AUTH plus PING", () =>
+            {
+                const string password = "space # 密码 \"secret\"";
+                string[]? authCommand = null;
+                string[]? pingCommand = null;
+                WithMockRedisServer(1, (stream, _) =>
+                {
+                    authCommand = ReadRespCommand(stream);
+                    WriteAscii(stream, "+OK\r\n");
+                    pingCommand = ReadRespCommand(stream);
+                    WriteAscii(stream, "+PONG\r\n");
+                }, port =>
+                {
+                    ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", port, password);
+                    Equal(true, ServiceProgram.ProbeRedis(settings, TimeSpan.FromSeconds(2)));
+                });
+                Equal(true, authCommand is ["AUTH", password]);
+                Equal(true, pingCommand is ["PING"]);
+            }),
+            ("TCP probe auth failure does not send PING or disclose password", () =>
+            {
+                const string secret = "super-secret-auth-token-do-not-leak";
+                bool receivedSecondCommand = false;
+                string? capturedError = null;
+                WithMockRedisServer(1, (stream, _) =>
+                {
+                    string[]? authCommand = ReadRespCommand(stream);
+                    Equal(true, authCommand is ["AUTH", secret]);
+                    WriteAscii(stream, "-WRONGPASS invalid username-password pair\r\n");
+                    stream.ReadTimeout = 150;
+                    try
+                    {
+                        if (stream.ReadByte() != -1)
+                        {
+                            receivedSecondCommand = true;
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        // Timeout or closed connection without PING is expected.
+                    }
+                }, port =>
+                {
+                    try
+                    {
+                        ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", port, secret);
+                        Equal(false, ServiceProgram.ProbeRedis(settings, TimeSpan.FromSeconds(2)));
+                    }
+                    catch (Exception exception)
+                    {
+                        capturedError = exception.ToString();
+                    }
+                });
+                Equal<string?>(null, capturedError);
+                Equal(false, receivedSecondCommand);
+            }),
+            ("TCP probe rejects incomplete reads and refused connections", () =>
+            {
+                WithMockRedisServer(2, (stream, attempt) =>
+                {
+                    _ = ReadRespCommand(stream);
+                    WriteAscii(stream, attempt == 1 ? "+PO" : "+PONG\n");
+                }, port =>
+                {
+                    ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", port, null);
+                    Equal(false, ServiceProgram.ProbeRedis(settings, TimeSpan.FromSeconds(2)));
+                    Equal(false, ServiceProgram.ProbeRedis(settings, TimeSpan.FromSeconds(2)));
+                });
+
+                TcpListener unused = new(IPAddress.Loopback, 0);
+                unused.Start();
+                int closedPort = ((IPEndPoint)unused.LocalEndpoint).Port;
+                unused.Stop();
+                ServiceProgram.Settings closedSettings = new("conf/redis.conf", "127.0.0.1", closedPort, null);
+                Equal(false, ServiceProgram.ProbeRedis(closedSettings, TimeSpan.FromSeconds(1)));
+            }),
+            ("WaitForRedis retries -LOADING with capped backoff and fast readiness", () =>
+            {
+                int attempts = 0;
+                TimeSpan readinessElapsed = TimeSpan.Zero;
+                WithMockRedisServer(3, (stream, attempt) =>
+                {
+                    attempts = attempt;
+                    string[]? command = ReadRespCommand(stream);
+                    Equal(true, command is ["PING"]);
+                    WriteAscii(stream, attempt < 3
+                        ? "-LOADING Redis is loading the dataset in memory\r\n"
+                        : "+PONG\r\n");
+                }, port =>
+                {
+                    using ManualResetEventSlim processExited = new(false);
+                    using ManualResetEventSlim stopRequested = new(false);
+                    ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", port, null);
+                    Stopwatch timer = Stopwatch.StartNew();
+                    bool ready = ServiceProgram.WaitForRedis(
+                        settings,
+                        process: null,
+                        processExited,
+                        stopRequested,
+                        TimeSpan.FromSeconds(5));
+                    timer.Stop();
+                    readinessElapsed = timer.Elapsed;
+                    Equal(true, ready);
+                });
+                Equal(3, attempts);
+                // Old behavior slept 500ms per retry + 100ms after PONG (>1100ms); backoff 25ms + 50ms is much faster.
+                Equal(true, readinessElapsed < TimeSpan.FromMilliseconds(500));
+            }),
+            ("WaitForRedis wakes immediately when process exits during backoff", () =>
+            {
+                using ManualResetEventSlim processExited = new(false);
+                using ManualResetEventSlim stopRequested = new(false);
+                TcpListener unused = new(IPAddress.Loopback, 0);
+                unused.Start();
+                int closedPort = ((IPEndPoint)unused.LocalEndpoint).Port;
+                unused.Stop();
+
+                Task signalTask = Task.Run(() =>
+                {
+                    Thread.Sleep(40);
+                    processExited.Set();
+                });
+
+                ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", closedPort, null);
+                Stopwatch timer = Stopwatch.StartNew();
+                bool ready = ServiceProgram.WaitForRedis(
+                    settings,
+                    process: null,
+                    processExited,
+                    stopRequested,
+                    TimeSpan.FromSeconds(5));
+                timer.Stop();
+                signalTask.GetAwaiter().GetResult();
+
+                Equal(false, ready);
+                Equal(true, timer.Elapsed < TimeSpan.FromMilliseconds(500));
+            }),
+            ("WaitForStopOrExit wakes immediately on child exit", () =>
+            {
+                using Process child = CreateTestChildProcess(delayMs: 50, exitCode: 42);
+                using ManualResetEventSlim processExited = new(false);
+                using ManualResetEventSlim stopRequested = new(false);
+                Stopwatch exitTimer = new();
+                EventHandler onExited = ServiceProgram.SubscribeProcessExit(child, processExited);
+                EventHandler markExit = (_, _) => exitTimer.Start();
+                child.Exited += markExit;
+                try
+                {
+                    Equal(true, child.Start());
+                    if (child.HasExited)
+                    {
+                        exitTimer.Start();
+                        processExited.Set();
+                    }
+
+                    InvalidOperationException? thrown = null;
+                    try
+                    {
+                        ServiceProgram.WaitForStopOrExit(child, processExited, stopRequested);
+                    }
+                    catch (InvalidOperationException exception)
+                    {
+                        thrown = exception;
+                    }
+                    TimeSpan wakeLatency = exitTimer.Elapsed;
+
+                    Equal(true, thrown is not null);
+                    Equal(true, thrown!.Message.Contains("42", StringComparison.Ordinal));
+                    Equal(true, wakeLatency < TimeSpan.FromMilliseconds(200));
+                }
+                finally
+                {
+                    child.Exited -= markExit;
+                    child.Exited -= onExited;
+                    if (!child.HasExited)
+                    {
+                        child.Kill(entireProcessTree: true);
+                        child.WaitForExit(5_000);
+                    }
+                }
+            }),
+            ("WaitForStopOrExit returns cleanly when stop is requested", () =>
+            {
+                using Process child = CreateTestChildProcess(delayMs: 5_000, exitCode: 0);
+                using ManualResetEventSlim processExited = new(false);
+                using ManualResetEventSlim stopRequested = new(false);
+                EventHandler onExited = ServiceProgram.SubscribeProcessExit(child, processExited);
+                try
+                {
+                    Equal(true, child.Start());
+                    Task stopTask = Task.Run(() =>
+                    {
+                        Thread.Sleep(30);
+                        stopRequested.Set();
+                    });
+                    Stopwatch timer = Stopwatch.StartNew();
+                    ServiceProgram.WaitForStopOrExit(child, processExited, stopRequested);
+                    timer.Stop();
+                    stopTask.GetAwaiter().GetResult();
+
+                    Equal(true, timer.Elapsed < TimeSpan.FromMilliseconds(500));
+                    Equal(false, child.HasExited);
+                }
+                finally
+                {
+                    child.Exited -= onExited;
+                    if (!child.HasExited)
+                    {
+                        child.Kill(entireProcessTree: true);
+                        child.WaitForExit(5_000);
+                    }
+                }
             })
         ];
         int failures = 0;
@@ -189,6 +664,43 @@ internal static class WindowsServiceTests
         }
         Console.WriteLine($"Windows service tests: {tests.Length - failures} passed, {failures} failed.");
         return failures == 0 ? 0 : 1;
+    }
+
+    private static void WithTempDir(Action<string> test)
+    {
+        string root = Directory.CreateTempSubdirectory("redis-wrapper-log-test-").FullName;
+        try { test(root); }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void WaitUntil(Func<bool> condition, int timeoutMs = 5000)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (condition()) return;
+            Thread.Sleep(10);
+        }
+        throw new Exception("Timed out waiting for condition.");
+    }
+
+    private sealed class FailingWriteStream(Action onDispose) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() => throw new IOException("Simulated disk failure on flush.");
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new IOException("Simulated disk failure on write.");
+        protected override void Dispose(bool disposing)
+        {
+            onDispose();
+            base.Dispose(disposing);
+        }
     }
 
     private static void WithConfig(string config, Action<string> test)
@@ -217,6 +729,144 @@ internal static class WindowsServiceTests
         try { test(); }
         catch (T) { return; }
         throw new Exception($"Expected {typeof(T).Name}.");
+    }
+
+    private static void WithMockRedisServer(int expectedConnections, Action<NetworkStream, int> handleConnection, Action<int> test)
+    {
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Exception? serverError = null;
+        Task serverTask = Task.Run(() =>
+        {
+            try
+            {
+                for (int attempt = 1; attempt <= expectedConnections; attempt++)
+                {
+                    using TcpClient client = listener.AcceptTcpClient();
+                    client.NoDelay = true;
+                    using NetworkStream stream = client.GetStream();
+                    handleConnection(stream, attempt);
+                }
+            }
+            catch (Exception exception)
+            {
+                serverError = exception;
+            }
+        });
+
+        try
+        {
+            test(port);
+            if (!serverTask.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("Mock Redis server did not finish handling expected connections.");
+            }
+            if (serverError is not null)
+            {
+                throw new Exception("Mock Redis server failed.", serverError);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    private static string[]? ReadRespCommand(NetworkStream stream)
+    {
+        string? header = ReadCrLfLine(stream);
+        if (header is null || !header.StartsWith('*'))
+        {
+            return null;
+        }
+        int count = int.Parse(header[1..], CultureInfo.InvariantCulture);
+        string[] args = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            string? lengthLine = ReadCrLfLine(stream);
+            if (lengthLine is null || !lengthLine.StartsWith('$'))
+            {
+                return null;
+            }
+            int byteLength = int.Parse(lengthLine[1..], CultureInfo.InvariantCulture);
+            byte[] payload = new byte[byteLength + 2];
+            int offset = 0;
+            while (offset < payload.Length)
+            {
+                int read = stream.Read(payload, offset, payload.Length - offset);
+                if (read == 0)
+                {
+                    return null;
+                }
+                offset += read;
+            }
+            if (payload[^2] != (byte)'\r' || payload[^1] != (byte)'\n')
+            {
+                return null;
+            }
+            args[i] = Encoding.UTF8.GetString(payload, 0, byteLength);
+        }
+        return args;
+    }
+
+    private static string? ReadCrLfLine(NetworkStream stream)
+    {
+        List<byte> bytes = [];
+        while (true)
+        {
+            int next = stream.ReadByte();
+            if (next == -1)
+            {
+                return null;
+            }
+            bytes.Add((byte)next);
+            if (bytes.Count >= 2 && bytes[^2] == (byte)'\r' && bytes[^1] == (byte)'\n')
+            {
+                return Encoding.UTF8.GetString(bytes.ToArray(), 0, bytes.Count - 2);
+            }
+        }
+    }
+
+    private static void WriteAscii(NetworkStream stream, string text)
+    {
+        byte[] bytes = Encoding.ASCII.GetBytes(text);
+        stream.Write(bytes, 0, bytes.Length);
+        stream.Flush();
+    }
+
+    private static Process CreateTestChildProcess(int delayMs, int exitCode)
+    {
+        ProcessStartInfo startInfo;
+        if (OperatingSystem.IsWindows())
+        {
+            startInfo = new ProcessStartInfo("powershell.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            startInfo.ArgumentList.Add("-NoProfile");
+            startInfo.ArgumentList.Add("-NonInteractive");
+            startInfo.ArgumentList.Add("-Command");
+            startInfo.ArgumentList.Add($"Start-Sleep -Milliseconds {delayMs}; exit {exitCode}");
+        }
+        else
+        {
+            string delaySeconds = (delayMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
+            startInfo = new ProcessStartInfo("/bin/sh")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            startInfo.ArgumentList.Add("-c");
+            startInfo.ArgumentList.Add($"sleep {delaySeconds}; exit {exitCode}");
+        }
+
+        return new Process
+        {
+            StartInfo = startInfo,
+            EnableRaisingEvents = true,
+        };
     }
 
     private static void Reject(string root, string message, string? secret = null)

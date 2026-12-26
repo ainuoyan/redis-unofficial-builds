@@ -139,9 +139,11 @@ try {
             $installed = $true
         } finally {
             if (-not $installed) {
+                Stop-RedisServiceIfRunning
                 Remove-RedisService
                 if ([IO.Directory]::Exists($script:RedisPrefix)) {
-                    Assert-NoReparsePoint -Path $script:RedisPrefix
+                    Lock-RedisWritableDirectories
+                    Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse
                     Remove-Item -LiteralPath $script:RedisPrefix -Recurse -Force
                 }
             }
