@@ -240,7 +240,7 @@ def apply_upstream_test_fixes(redis_version: str, source_root: Path) -> str:
             "redis-8.10.4-defrag-and-test-stability",
         )
     if (major, minor) == (8, 8) and patch >= 5:
-        return _apply_reviewed_patch(
+        base_status = _apply_reviewed_patch(
             source_root,
             Path(__file__).with_name("redis-8.8.5-test-stability.patch"),
             (
@@ -249,6 +249,18 @@ def apply_upstream_test_fixes(redis_version: str, source_root: Path) -> str:
                 Path("tests/unit/type/list.tcl"),
             ),
             "redis-8.8.5-defrag-and-test-stability",
+        )
+        if patch != 6:
+            return base_status
+        return _apply_reviewed_patch(
+            source_root,
+            Path(__file__).with_name("redis-8.8.6-idmp-and-replication.patch"),
+            (
+                Path("tests/unit/memefficiency.tcl"),
+                Path("tests/unit/type/stream.tcl"),
+                Path("tests/unit/moduleapi/testrdb.tcl"),
+            ),
+            "redis-8.8.6-idmp-and-replication",
         )
     # Reuse reviewed source states within a maintenance series. git apply checks
     # every hunk (or its reverse); a changed upstream state still fails closed.
