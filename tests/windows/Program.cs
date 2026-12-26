@@ -342,7 +342,14 @@ internal static class WindowsServiceTests
                 using (ServiceLogWriter writer = new(logPath))
                 {
                     Equal(true, writer.Enqueue("before-delete"));
-                    WaitUntil(() => File.Exists(logPath) && File.ReadAllText(logPath).Contains("before-delete", StringComparison.Ordinal));
+                    WaitUntil(() =>
+                    {
+                        if (!File.Exists(logPath)) return false;
+                        using FileStream input = new(logPath, FileMode.Open, FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete);
+                        using StreamReader reader = new(input);
+                        return reader.ReadToEnd().Contains("before-delete", StringComparison.Ordinal);
+                    });
                     File.Delete(logPath);
                     Equal(false, File.Exists(logPath));
 
@@ -578,6 +585,28 @@ internal static class WindowsServiceTests
 
                 Equal(false, ready);
                 Equal(true, timer.Elapsed < TimeSpan.FromMilliseconds(500));
+            }),
+            ("WaitForRedis interrupts a pending PING on stop or exit", () =>
+            {
+                foreach (bool stop in new[] { false, true })
+                {
+                    using ManualResetEventSlim processExited = new(false);
+                    using ManualResetEventSlim stopRequested = new(false);
+                    using ManualResetEventSlim finished = new(false);
+                    WithMockRedisServer(1, (stream, _) =>
+                    {
+                        Equal("PING", ReadRespCommand(stream)![0]);
+                        (stop ? stopRequested : processExited).Set();
+                        Equal(true, finished.Wait(TimeSpan.FromMilliseconds(500)));
+                    }, port =>
+                    {
+                        ServiceProgram.Settings settings = new("conf/redis.conf", "127.0.0.1", port, null);
+                        bool ready = ServiceProgram.WaitForRedis(settings, null, processExited,
+                            stopRequested, TimeSpan.FromSeconds(5));
+                        finished.Set();
+                        Equal(false, ready);
+                    });
+                }
             }),
             ("WaitForStopOrExit wakes immediately on child exit", () =>
             {

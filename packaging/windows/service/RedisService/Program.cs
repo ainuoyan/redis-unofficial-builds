@@ -250,7 +250,7 @@ internal static class Program
         }
     }
 
-    internal static bool ProbeRedis(Settings settings, TimeSpan timeout)
+    internal static bool ProbeRedis(Settings settings, TimeSpan timeout, WaitHandle[]? stopSignals = null)
     {
         if (timeout <= TimeSpan.Zero)
         {
@@ -258,9 +258,17 @@ internal static class Program
         }
 
         using CancellationTokenSource cts = new(timeout);
+        List<RegisteredWaitHandle> registrations = new(2);
         TcpClient? client = null;
         try
         {
+            // On Windows even a closed port can take seconds to refuse a connection.
+            foreach (WaitHandle signal in stopSignals ?? Array.Empty<WaitHandle>())
+            {
+                registrations.Add(ThreadPool.RegisterWaitForSingleObject(
+                    signal, CancelProbe, cts, Timeout.Infinite, executeOnlyOnce: true));
+            }
+
             if (IPAddress.TryParse(settings.BindAddress, out IPAddress? address))
             {
                 client = new TcpClient(address.AddressFamily);
@@ -297,8 +305,16 @@ internal static class Program
         }
         finally
         {
+            foreach (RegisteredWaitHandle registration in registrations)
+                registration.Unregister(null);
             client?.Dispose();
         }
+    }
+
+    private static void CancelProbe(object? state, bool timedOut)
+    {
+        try { ((CancellationTokenSource)state!).Cancel(); }
+        catch (ObjectDisposedException) { } // Already queued when the probe finished.
     }
 
     private static byte[] BuildRespCommand(params string[] arguments)
@@ -369,7 +385,7 @@ internal static class Program
                 ? remaining
                 : TimeSpan.FromMilliseconds(MaxProbeTimeoutMs);
 
-            if (ProbeRedis(settings, probeTimeout))
+            if (ProbeRedis(settings, probeTimeout, waitHandles))
             {
                 return !(process?.HasExited ?? false) && !processExited.IsSet && !stopRequested.IsSet;
             }
