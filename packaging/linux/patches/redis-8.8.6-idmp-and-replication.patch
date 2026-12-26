@@ -1,0 +1,51 @@
+diff --git a/tests/unit/memefficiency.tcl b/tests/unit/memefficiency.tcl
+--- a/tests/unit/memefficiency.tcl
++++ b/tests/unit/memefficiency.tcl
+@@ -595,5 +595,7 @@
+             r config set maxmemory 0
+
+-            set n 50000
++            # Keep fixed cluster allocator overhead below 5% of live data.
++            # Each of the ten producers remains below its 10000-entry limit.
++            set n [expr {$type eq "cluster" ? 80000 : 50000}]
+
+             # Create the stream first and configure IDMP limits
+diff --git a/tests/unit/type/stream.tcl b/tests/unit/type/stream.tcl
+--- a/tests/unit/type/stream.tcl
++++ b/tests/unit/type/stream.tcl
+@@ -1089,4 +1089,13 @@
+         $db0 FLUSHALL
+
++        # Recreating a stream resets its sequence. Wait for a new server millisecond
++        # so the first two generated IDs cannot repeat the pre-FLUSHALL IDs.
++        set old_ms [lindex [split $id0 -] 0]
++        wait_for_condition 100 1 {
++            [lassign [$db0 TIME] seconds micros] eq "" &&
++            $seconds * 1000 + $micros / 1000 > $old_ms
++        } else {
++            fail "Server time did not advance after FLUSHALL"
++        }
+         $db0 XADD mystream IDMP p1 "init" * field "init"
+         $db0 XCFGSET mystream IDMP-DURATION 2
+diff --git a/tests/unit/moduleapi/testrdb.tcl b/tests/unit/moduleapi/testrdb.tcl
+--- a/tests/unit/moduleapi/testrdb.tcl
++++ b/tests/unit/moduleapi/testrdb.tcl
+@@ -234,4 +234,9 @@
+                     $master config set rdbcompression no
+
++                    # The replica can reconnect as soon as EXEC kills the link.
++                    # Arm the slow save before the new full sync can fork.
++                    if {$testType eq "Aborted"} {
++                        $master config set rdb-key-save-delay 10000
++                    }
+                     # Force the replica to try another full sync (this time it will have matching master replid)
+                     $master multi
+@@ -246,8 +251,4 @@
+                     switch $testType {
+                         "Aborted" {
+-                            # Set master with a slow rdb generation, so that we can easily intercept loading
+-                            # 10ms per key, with 1000 keys is 10 seconds
+-                            $master config set rdb-key-save-delay 10000
+-
+                             test {Diskless load swapdb RedisModuleEvent_ReplAsyncLoad handling: during loading, can keep module variable same as before} {
+                                 # Wait for the replica to start reading the rdb and module for acknowledgement
