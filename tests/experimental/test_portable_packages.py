@@ -993,6 +993,102 @@ class PortablePackageTests(unittest.TestCase):
         self.assertIn("Assert-RedisBackupDirectory -Path $backup", update)
         self.assertNotIn("New-Item -ItemType Directory -Path $backup -Force", update)
 
+    def test_windows_scripts_harden_icacls_and_post_stop_reparse_checks(self) -> None:
+        import re
+
+        common = WINDOWS_COMMON_SCRIPT.read_text(encoding="utf-8")
+        install = (ROOT / "packaging/windows/scripts/Install-Redis.ps1").read_text(
+            encoding="utf-8"
+        )
+        update = (ROOT / "packaging/windows/scripts/Update-Redis.ps1").read_text(
+            encoding="utf-8"
+        )
+        uninstall = (ROOT / "packaging/windows/scripts/Uninstall-Redis.ps1").read_text(
+            encoding="utf-8"
+        )
+
+        # Every icacls.exe invocation in Common-Redis.ps1 must include /L.
+        joined_common = re.sub(r"`\r?\n[ \t]*", " ", common)
+        icacls_lines = [
+            line.strip()
+            for line in joined_common.splitlines()
+            if "icacls.exe" in line
+        ]
+        self.assertGreaterEqual(len(icacls_lines), 8)
+        for line in icacls_lines:
+            with self.subTest(icacls_call=line):
+                self.assertIn(" /L ", f"{line} ")
+
+        # Assert-NoReparsePoint must walk directories explicitly without Get-ChildItem -Recurse.
+        reparse_match = re.search(
+            r"function Assert-NoReparsePoint \{.*?\n\}",
+            common,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(reparse_match)
+        reparse_body = reparse_match.group(0)
+        self.assertNotIn("Get-ChildItem", reparse_body)
+        self.assertIn("EnumerateFileSystemInfos()", reparse_body)
+        self.assertIn("function Lock-RedisWritableDirectories", common)
+
+        # Update-Redis.ps1: post-stop lock + recursive check before both Set-RedisAccessControl calls.
+        try_block = update[update.index("Stop-RedisServiceIfRunning"):update.index("} finally {")]
+        self.assertLess(
+            try_block.index("Stop-RedisServiceIfRunning"),
+            try_block.index("Lock-RedisWritableDirectories"),
+        )
+        self.assertLess(
+            try_block.index("Lock-RedisWritableDirectories"),
+            try_block.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+        )
+        self.assertLess(
+            try_block.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+            try_block.index("Set-RedisAccessControl"),
+        )
+
+        rollback_block = update[update.index("if (-not $updated)"):]
+        self.assertLess(
+            rollback_block.index("Stop-RedisServiceIfRunning"),
+            rollback_block.index("Lock-RedisWritableDirectories"),
+        )
+        self.assertLess(
+            rollback_block.index("Lock-RedisWritableDirectories"),
+            rollback_block.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+        )
+        self.assertLess(
+            rollback_block.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+            rollback_block.index("Set-RedisAccessControl"),
+        )
+
+        # Uninstall-Redis.ps1: post-stop/remove lock + recursive check before Remove-Item.
+        self.assertLess(
+            uninstall.index("Remove-RedisService"),
+            uninstall.index("Lock-RedisWritableDirectories"),
+        )
+        self.assertLess(
+            uninstall.index("Lock-RedisWritableDirectories"),
+            uninstall.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+        )
+        self.assertLess(
+            uninstall.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+            uninstall.index("Remove-Item -LiteralPath $script:RedisPrefix -Recurse -Force"),
+        )
+
+        # Install-Redis.ps1 rollback: post-stop/remove lock + recursive check before Remove-Item.
+        install_rollback = install[install.index("if (-not $installed)"):]
+        self.assertLess(
+            install_rollback.index("Remove-RedisService"),
+            install_rollback.index("Lock-RedisWritableDirectories"),
+        )
+        self.assertLess(
+            install_rollback.index("Lock-RedisWritableDirectories"),
+            install_rollback.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+        )
+        self.assertLess(
+            install_rollback.index("Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse"),
+            install_rollback.index("Remove-Item -LiteralPath $script:RedisPrefix -Recurse -Force"),
+        )
+
     def test_runtime_identity_is_bound_to_install_state(self) -> None:
         musl = (ROOT / "packaging/musl/scripts/common.sh").read_text(
             encoding="utf-8"

@@ -254,6 +254,9 @@ class WorkflowSecurityTests(unittest.TestCase):
         )
 
     def test_release_metadata_and_attestations_are_current(self) -> None:
+        verifier_script = (
+            ROOT / "scripts/release/verify_attestations.py"
+        ).read_text(encoding="utf-8")
         self.assertIn("manifest.json", self.workflow)
         self.assertIn("SHA256SUMS", self.workflow)
         self.assertIn(".spdx.json", self.workflow)
@@ -262,20 +265,69 @@ class WorkflowSecurityTests(unittest.TestCase):
         )
         self.assertEqual(self.workflow.count(pinned_attest), 2)
         self.assertIn("sbom-path:", self.workflow)
-        self.assertGreaterEqual(self.workflow.count("gh attestation verify"), 3)
+        self.assertEqual(
+            self.workflow.count("python3 scripts/release/verify_attestations.py"), 4
+        )
         self.assertIn("https://slsa.dev/provenance/v1", self.workflow)
         self.assertIn("https://spdx.dev/Document/v2.3", self.workflow)
+        self.assertIn("https://slsa.dev/provenance/v1", verifier_script)
+        self.assertIn("https://spdx.dev/Document/v2.3", verifier_script)
+        self.assertIn('"attestation"', verifier_script)
+        self.assertIn('"verify"', verifier_script)
+        for flag in (
+            "--repo",
+            "--cert-identity",
+            "--signer-digest",
+            "--source-digest",
+            "--source-ref",
+            "--predicate-type",
+            "--deny-self-hosted-runners",
+        ):
+            self.assertIn(flag, verifier_script)
         self.assertIn("--cert-identity", self.workflow)
         self.assertIn("--signer-digest", self.workflow)
         self.assertIn("--source-digest", self.workflow)
+        self.assertIn("--source-ref", self.workflow)
         self.assertIn("--deny-self-hosted-runners", self.workflow)
-        self.assertIn("for asset in published-assets/*", self.workflow)
         self.assertIn("full_release_metadata.py", self.workflow)
-        self.assertIn("published-assets/*.zip", self.workflow)
+        self.assertIn("--asset-dir existing-release-assets", self.workflow)
+        self.assertIn("--asset-dir release-assets", self.workflow)
+        self.assertIn("--asset-dir published-assets", self.workflow)
+        self.assertIn("--asset-dir published-readback-assets", self.workflow)
         self.assertIn("release_acceptance:", self.workflow)
         self.assertIn("Create and validate exact 21-asset candidate", self.workflow)
         self.assertIn("full-release-candidate", self.workflow)
         self.assertIn("Download verified full-platform candidate", self.workflow)
+
+        prepare_section = self.workflow.split("\n  prepare:\n", 1)[1].split(
+            "\n  build:\n", 1
+        )[0]
+        step7_section = self.workflow.split(
+            "- name: Verify uploaded attestations before publication\n", 1
+        )[1].split("- name: Prepare release notes\n", 1)[0]
+        step9_section = self.workflow.split(
+            "- name: Create verified draft and publish once\n", 1
+        )[1]
+
+        for section_name, section, expected_attempts, expected_calls in (
+            ("prepare", prepare_section, "--attempts 3", 1),
+            ("release step 7", step7_section, "--attempts 6", 1),
+            ("release step 9", step9_section, "--attempts 3", 2),
+        ):
+            with self.subTest(section=section_name):
+                self.assertEqual(
+                    section.count("python3 scripts/release/verify_attestations.py"),
+                    expected_calls,
+                )
+                self.assertEqual(section.count(expected_attempts), expected_calls)
+                for flag in (
+                    "--cert-identity",
+                    "--signer-digest",
+                    "--source-digest",
+                    "--source-ref",
+                    "--deny-self-hosted-runners",
+                ):
+                    self.assertEqual(section.count(flag), expected_calls)
 
     def test_release_notes_include_both_attestation_verification_commands(self) -> None:
         notes = self.workflow.split("- name: Prepare release notes", 1)[1].split(
