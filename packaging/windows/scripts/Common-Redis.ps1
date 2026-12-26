@@ -75,10 +75,18 @@ function Assert-NoReparsePoint {
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw (Get-RedisText "Reparse points are not accepted: $Path" "不接受重解析点：$Path")
     }
-    if ($Recurse) {
-        foreach ($child in Get-ChildItem -LiteralPath $Path -Force -Recurse -ErrorAction Stop) {
-            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw (Get-RedisText "Reparse points are not accepted: $($child.FullName)" "不接受重解析点：$($child.FullName)")
+    if ($Recurse -and $item.PSIsContainer) {
+        $pending = [Collections.Generic.Queue[string]]::new()
+        $pending.Enqueue($item.FullName)
+        while ($pending.Count -gt 0) {
+            $current = $pending.Dequeue()
+            foreach ($child in [IO.DirectoryInfo]::new($current).EnumerateFileSystemInfos()) {
+                if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw (Get-RedisText "Reparse points are not accepted: $($child.FullName)" "不接受重解析点：$($child.FullName)")
+                }
+                if (($child.Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+                    $pending.Enqueue($child.FullName)
+                }
             }
         }
     }
@@ -137,20 +145,20 @@ function Assert-RedisTrustedTree {
 
 function Set-RedisAdministrativeAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
-    & icacls.exe $Path /setowner '*S-1-5-32-544' | Out-Null
+    & icacls.exe $Path /setowner '*S-1-5-32-544' /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText "Unable to set the administrative owner: $Path" "无法设置管理员所有者：$Path") }
     & icacls.exe $Path /inheritance:r /grant:r `
-        '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+        '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText "Unable to secure administrative path: $Path" "无法设置管理员路径的安全权限：$Path") }
 }
 
 function Set-RedisAdministrativeTreeAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
-    & icacls.exe $Path /setowner '*S-1-5-32-544' /T /C | Out-Null
+    & icacls.exe $Path /setowner '*S-1-5-32-544' /T /C /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText "Unable to set administrative tree ownership: $Path" "无法设置管理员目录树的所有权：$Path") }
     # /T includes ordinary files: directory-only (OI)(CI) grants leave them unreadable.
     & icacls.exe $Path /inheritance:r /grant:r `
-        '*S-1-5-18:F' '*S-1-5-32-544:F' /T /C | Out-Null
+        '*S-1-5-18:F' '*S-1-5-32-544:F' /T /C /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText "Unable to secure administrative tree: $Path" "无法设置管理员目录树的安全权限：$Path") }
 }
 
@@ -318,7 +326,7 @@ function Write-RedisState {
     $temporary = "$script:RedisStateFile.tmp.$PID"
     [IO.File]::WriteAllText($temporary, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $temporary -Destination $script:RedisStateFile -Force
-    & icacls.exe $script:RedisStateFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+    & icacls.exe $script:RedisStateFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText 'Unable to secure the installation state file.' "无法设置安装状态文件的安全权限。") }
 }
 
@@ -401,14 +409,26 @@ function Copy-RedisProgramFiles {
     }
 }
 
+function Lock-RedisWritableDirectories {
+    foreach ($directory in @('data', 'log', 'run')) {
+        $path = Join-Path $script:RedisPrefix $directory
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) { continue }
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw (Get-RedisText "Reparse points are not accepted: $path" "不接受重解析点：$path")
+        }
+        Set-RedisAdministrativeAcl -Path $path
+    }
+}
+
 function Set-RedisAccessControl {
-    & icacls.exe $script:RedisPrefix /setowner '*S-1-5-32-544' /T /C | Out-Null
+    & icacls.exe $script:RedisPrefix /setowner '*S-1-5-32-544' /T /C /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText 'Unable to set the Redis installation owner.' "无法设置 Redis 安装的所有者。") }
-    & icacls.exe $script:RedisPrefix /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' | Out-Null
+    & icacls.exe $script:RedisPrefix /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText 'Unable to secure the Redis installation prefix.' "无法设置 Redis 安装目录的安全权限。") }
     foreach ($directory in @('data', 'log', 'run')) {
         $path = Join-Path $script:RedisPrefix $directory
-        & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' | Out-Null
+        & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' /L | Out-Null
         if ($LASTEXITCODE -ne 0) { throw (Get-RedisText "Unable to secure $path." "无法设置 $path 的安全权限。") }
     }
 }

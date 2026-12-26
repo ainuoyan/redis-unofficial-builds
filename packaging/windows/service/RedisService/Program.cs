@@ -1,8 +1,11 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Channels;
 
 namespace RedisUnofficial.Service;
 
@@ -23,9 +26,9 @@ internal static class Program
     private const int FailedServiceControllerConnect = 1063;
 
     private static readonly ManualResetEventSlim StopRequested = new(false);
-    private static readonly object LogLock = new();
     private static readonly ServiceMainDelegate ServiceMainCallback = ServiceMain;
     private static readonly HandlerExDelegate HandlerCallback = Handler;
+    private static ServiceLogWriter? _logWriter;
     private static IntPtr _statusHandle;
     private static uint _checkpoint;
 
@@ -91,10 +94,12 @@ internal static class Program
         {
             RunService();
             ReportStatus(ServiceStopped, acceptedControls: 0, win32ExitCode: 0);
+            DisposeLogWriter();
         }
         catch (Exception exception)
         {
             Log($"Service failure: {exception}");
+            DisposeLogWriter();
             // A fatal wrapper or child-process failure must terminate without
             // reporting a clean SERVICE_STOPPED state so SCM recovery runs.
             Environment.Exit(1);
@@ -131,16 +136,25 @@ internal static class Program
         process.ErrorDataReceived += (_, eventArgs) => LogRedisOutput("stderr", eventArgs.Data, settings.Password);
         process.StartInfo.ArgumentList.Add(
             Path.GetRelativePath(prefix, configPath).Replace('\\', '/'));
-        if (!process.Start())
-        {
-            throw new InvalidOperationException("Unable to start redis-server.exe.");
-        }
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
 
+        using ManualResetEventSlim processExited = new(false);
+        EventHandler onProcessExited = SubscribeProcessExit(process, processExited);
+        bool started = false;
         try
         {
-            if (!WaitForRedis(settings, process, TimeSpan.FromSeconds(60)))
+            if (!process.Start())
+            {
+                throw new InvalidOperationException("Unable to start redis-server.exe.");
+            }
+            started = true;
+            if (process.HasExited)
+            {
+                processExited.Set();
+            }
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            if (!WaitForRedis(settings, process, processExited, StopRequested, TimeSpan.FromSeconds(60)))
             {
                 if (process.HasExited)
                 {
@@ -156,25 +170,21 @@ internal static class Program
                 ServiceRunning,
                 ServiceAcceptStop | ServiceAcceptShutdown | ServiceAcceptPreshutdown);
 
-            while (!StopRequested.Wait(500))
-            {
-                if (process.HasExited)
-                {
-                    throw new InvalidOperationException($"redis-server.exe exited with code {process.ExitCode}.");
-                }
-            }
+            WaitForStopOrExit(process, processExited, StopRequested);
 
             ReportStatus(ServiceStopPending, acceptedControls: 0, waitHint: Settings.ShutdownTimeoutSeconds * 1000);
             StopChild(process, settings);
         }
         finally
         {
-            if (!process.HasExited)
+            process.Exited -= onProcessExited;
+            if (started && !process.HasExited)
             {
                 Log("Terminating the managed Redis process after service failure.");
                 process.Kill(entireProcessTree: true);
                 process.WaitForExit(10_000);
             }
+            DisposeLogWriter();
         }
     }
 
@@ -207,19 +217,178 @@ internal static class Program
         throw new InvalidOperationException("No configured Redis bind address is available on this machine.");
     }
 
-    private static bool WaitForRedis(Settings settings, Process process, TimeSpan timeout)
+    internal static EventHandler SubscribeProcessExit(Process process, ManualResetEventSlim processExited)
     {
-        Stopwatch timer = Stopwatch.StartNew();
-        while (timer.Elapsed < timeout && !process.HasExited && !StopRequested.IsSet)
+        EventHandler handler = (_, _) =>
         {
-            if (RunRedisCli(settings, "ping", out string output)
-                && output.Trim().Equals("PONG", StringComparison.Ordinal))
+            try
             {
-                Thread.Sleep(100);
-                return !process.HasExited;
+                processExited.Set();
             }
-            Thread.Sleep(500);
+            catch (ObjectDisposedException)
+            {
+                // Ignore late Exited callbacks racing with cleanup.
+            }
+        };
+        process.Exited += handler;
+        return handler;
+    }
+
+    internal static void WaitForStopOrExit(
+        Process process,
+        ManualResetEventSlim processExited,
+        ManualResetEventSlim stopRequested)
+    {
+        if (process.HasExited)
+        {
+            processExited.Set();
         }
+        WaitHandle.WaitAny([stopRequested.WaitHandle, processExited.WaitHandle]);
+        if (!stopRequested.IsSet && process.HasExited)
+        {
+            throw new InvalidOperationException($"redis-server.exe exited with code {process.ExitCode}.");
+        }
+    }
+
+    internal static bool ProbeRedis(Settings settings, TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        using CancellationTokenSource cts = new(timeout);
+        TcpClient? client = null;
+        try
+        {
+            if (IPAddress.TryParse(settings.BindAddress, out IPAddress? address))
+            {
+                client = new TcpClient(address.AddressFamily);
+                client.ConnectAsync(address, settings.Port, cts.Token).AsTask().GetAwaiter().GetResult();
+            }
+            else
+            {
+                client = new TcpClient();
+                client.ConnectAsync(settings.BindAddress, settings.Port, cts.Token).AsTask().GetAwaiter().GetResult();
+            }
+
+            client.NoDelay = true;
+            using NetworkStream stream = client.GetStream();
+
+            if (settings.Password is not null)
+            {
+                byte[] authCommand = BuildRespCommand("AUTH", settings.Password);
+                stream.WriteAsync(authCommand, cts.Token).AsTask().GetAwaiter().GetResult();
+                string? authReply = ReadRespLine(stream, cts.Token);
+                if (!string.Equals(authReply, "+OK\r\n", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            byte[] pingCommand = BuildRespCommand("PING");
+            stream.WriteAsync(pingCommand, cts.Token).AsTask().GetAwaiter().GetResult();
+            string? pingReply = ReadRespLine(stream, cts.Token);
+            return string.Equals(pingReply, "+PONG\r\n", StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is SocketException or IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            client?.Dispose();
+        }
+    }
+
+    private static byte[] BuildRespCommand(params string[] arguments)
+    {
+        using MemoryStream stream = new();
+        byte[] header = Encoding.ASCII.GetBytes($"*{arguments.Length.ToString(CultureInfo.InvariantCulture)}\r\n");
+        stream.Write(header);
+        foreach (string argument in arguments)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(argument);
+            byte[] lengthPrefix = Encoding.ASCII.GetBytes($"${payload.Length.ToString(CultureInfo.InvariantCulture)}\r\n");
+            stream.Write(lengthPrefix);
+            stream.Write(payload);
+            stream.Write("\r\n"u8);
+        }
+        return stream.ToArray();
+    }
+
+    private static string? ReadRespLine(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        const int MaxLineBytes = 1024;
+        byte[] buffer = new byte[MaxLineBytes];
+        byte[] singleByte = new byte[1];
+        int count = 0;
+
+        while (count < MaxLineBytes)
+        {
+            int read = stream.ReadAsync(singleByte.AsMemory(0, 1), cancellationToken).AsTask().GetAwaiter().GetResult();
+            if (read == 0)
+            {
+                return null;
+            }
+            byte current = singleByte[0];
+            buffer[count++] = current;
+            if (count >= 2 && buffer[count - 2] == (byte)'\r' && current == (byte)'\n')
+            {
+                return Encoding.UTF8.GetString(buffer, 0, count);
+            }
+        }
+
+        return null;
+    }
+
+    internal static bool WaitForRedis(
+        Settings settings,
+        Process? process,
+        ManualResetEventSlim processExited,
+        ManualResetEventSlim stopRequested,
+        TimeSpan timeout)
+    {
+        const int InitialBackoffMs = 25;
+        const int MaxBackoffMs = 250;
+        const int MaxProbeTimeoutMs = 2_000;
+
+        Stopwatch timer = Stopwatch.StartNew();
+        int backoffMs = InitialBackoffMs;
+        WaitHandle[] waitHandles = [stopRequested.WaitHandle, processExited.WaitHandle];
+
+        while (timer.Elapsed < timeout && !stopRequested.IsSet && !(process?.HasExited ?? false) && !processExited.IsSet)
+        {
+            TimeSpan remaining = timeout - timer.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            TimeSpan probeTimeout = remaining < TimeSpan.FromMilliseconds(MaxProbeTimeoutMs)
+                ? remaining
+                : TimeSpan.FromMilliseconds(MaxProbeTimeoutMs);
+
+            if (ProbeRedis(settings, probeTimeout))
+            {
+                return !(process?.HasExited ?? false) && !processExited.IsSet && !stopRequested.IsSet;
+            }
+
+            remaining = timeout - timer.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            int waitMs = (int)Math.Min(backoffMs, Math.Ceiling(remaining.TotalMilliseconds));
+            if (waitMs > 0 && WaitHandle.WaitAny(waitHandles, waitMs) != WaitHandle.WaitTimeout)
+            {
+                return false;
+            }
+
+            backoffMs = Math.Min(backoffMs * 2, MaxBackoffMs);
+        }
+
         return false;
     }
 
@@ -324,18 +493,36 @@ internal static class Program
         return path;
     }
 
+    private static string DefaultLogPath() => Path.Combine(PrefixPath(), "log", "service-wrapper.log");
+
+    private static ServiceLogWriter GetOrCreateLogWriter()
+    {
+        ServiceLogWriter? existing = Volatile.Read(ref _logWriter);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        ServiceLogWriter created = new(DefaultLogPath());
+        ServiceLogWriter? winner = Interlocked.CompareExchange(ref _logWriter, created, null);
+        if (winner is not null)
+        {
+            created.Dispose();
+            return winner;
+        }
+        return created;
+    }
+
+    private static void DisposeLogWriter()
+    {
+        Interlocked.Exchange(ref _logWriter, null)?.Dispose();
+    }
+
     private static void Log(string message)
     {
         try
         {
-            lock (LogLock)
-            {
-                string logDirectory = Path.Combine(PrefixPath(), "log");
-                Directory.CreateDirectory(logDirectory);
-                File.AppendAllText(
-                    Path.Combine(logDirectory, "service-wrapper.log"),
-                    $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}");
-            }
+            GetOrCreateLogWriter().Enqueue(message);
         }
         catch
         {
@@ -343,11 +530,19 @@ internal static class Program
         }
     }
 
-    private static void LogRedisOutput(string stream, string? line, string? password)
+    internal static void LogRedisOutput(string stream, string? line, string? password)
     {
         if (!string.IsNullOrEmpty(line))
         {
             Log($"redis {stream}: {(string.IsNullOrEmpty(password) ? line : line.Replace(password, "[redacted]", StringComparison.Ordinal))}");
+        }
+    }
+
+    internal static void LogRedisOutput(string stream, string? line, string? password, ServiceLogWriter writer)
+    {
+        if (!string.IsNullOrEmpty(line))
+        {
+            writer.Enqueue($"redis {stream}: {(string.IsNullOrEmpty(password) ? line : line.Replace(password, "[redacted]", StringComparison.Ordinal))}");
         }
     }
 
@@ -412,4 +607,190 @@ internal static class Program
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetServiceStatus(IntPtr statusHandle, ref ServiceStatus serviceStatus);
+}
+
+internal sealed class ServiceLogWriter : IDisposable
+{
+    internal const int DefaultCapacity = 4096;
+    internal static readonly TimeSpan DefaultDisposeTimeout = TimeSpan.FromSeconds(2);
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly string _logPath;
+    private readonly TimeSpan _disposeTimeout;
+    private readonly Func<string, StreamWriter>? _writerFactory;
+    private readonly Channel<string> _channel;
+    private readonly Task _drainTask;
+    private StreamWriter? _writer;
+    private int _openCount;
+    private int _disposed;
+
+    internal ServiceLogWriter(
+        string logPath,
+        int capacity = DefaultCapacity,
+        TimeSpan? disposeTimeout = null,
+        Func<string, StreamWriter>? writerFactory = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        _logPath = logPath;
+        _disposeTimeout = disposeTimeout ?? DefaultDisposeTimeout;
+        _writerFactory = writerFactory;
+        _channel = Channel.CreateBounded<string>(new BoundedChannelOptions(capacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false,
+        });
+        _drainTask = Task.Run(DrainAsync);
+    }
+
+    internal int OpenCount => Volatile.Read(ref _openCount);
+
+    internal bool Enqueue(string message)
+    {
+        string formatted = $"{DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)} {message}";
+        return _channel.Writer.TryWrite(formatted);
+    }
+
+    private async Task DrainAsync()
+    {
+        try
+        {
+            while (await _channel.Reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                bool wroteAny = false;
+                bool openFailed = false;
+                while (_channel.Reader.TryRead(out string? line))
+                {
+                    if (openFailed)
+                    {
+                        continue;
+                    }
+
+                    StreamWriter? writer;
+                    try
+                    {
+                        if (!wroteAny && _writer is not null && _writerFactory is null && !File.Exists(_logPath))
+                        {
+                            ResetWriter();
+                        }
+                        writer = EnsureWriter();
+                    }
+                    catch
+                    {
+                        ResetWriter();
+                        wroteAny = false;
+                        openFailed = true;
+                        continue;
+                    }
+
+                    try
+                    {
+                        writer.WriteLine(line);
+                        wroteAny = true;
+                    }
+                    catch
+                    {
+                        ResetWriter();
+                        wroteAny = false;
+                    }
+                }
+
+                if (wroteAny && _writer is not null)
+                {
+                    try
+                    {
+                        _writer.Flush();
+                    }
+                    catch
+                    {
+                        ResetWriter();
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Logging must never crash the service.
+        }
+        finally
+        {
+            ResetWriter();
+        }
+    }
+
+    private StreamWriter EnsureWriter()
+    {
+        if (_writer is not null)
+        {
+            return _writer;
+        }
+
+        if (_writerFactory is not null)
+        {
+            _writer = _writerFactory(_logPath);
+            Interlocked.Increment(ref _openCount);
+            return _writer;
+        }
+
+        string? directory = Path.GetDirectoryName(_logPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        FileStream stream = new(
+            _logPath,
+            FileMode.Append,
+            FileAccess.Write,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 4096,
+            FileOptions.None);
+        try
+        {
+            _writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 4096, leaveOpen: false);
+            Interlocked.Increment(ref _openCount);
+            return _writer;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    private void ResetWriter()
+    {
+        StreamWriter? writer = _writer;
+        _writer = null;
+        if (writer is not null)
+        {
+            try
+            {
+                writer.Dispose();
+            }
+            catch
+            {
+                // Ignore errors while closing a broken writer.
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _channel.Writer.TryComplete();
+        try
+        {
+            _drainTask.Wait(_disposeTimeout);
+        }
+        catch
+        {
+            // Never block or throw during shutdown.
+        }
+    }
 }
