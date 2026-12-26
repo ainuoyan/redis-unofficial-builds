@@ -154,6 +154,8 @@ function Set-RedisAdministrativeAcl {
 
 function Set-RedisAdministrativeTreeAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
+    # icacls /T can descend into junctions even with /L.
+    Assert-NoReparsePoint -Path $Path -Recurse
     & icacls.exe $Path /setowner '*S-1-5-32-544' /T /C /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText "Unable to set administrative tree ownership: $Path" "无法设置管理员目录树的所有权：$Path") }
     # /T includes ordinary files: directory-only (OI)(CI) grants leave them unreadable.
@@ -422,6 +424,7 @@ function Lock-RedisWritableDirectories {
 }
 
 function Set-RedisAccessControl {
+    Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse
     & icacls.exe $script:RedisPrefix /setowner '*S-1-5-32-544' /T /C /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw (Get-RedisText 'Unable to set the Redis installation owner.' "无法设置 Redis 安装的所有者。") }
     & icacls.exe $script:RedisPrefix /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /L | Out-Null
