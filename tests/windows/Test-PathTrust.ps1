@@ -67,11 +67,15 @@ try {
     Assert-Throws -Action { Assert-NoReparsePoint -Path $stage -Recurse } `
         -Message 'A nested directory junction was accepted by Assert-NoReparsePoint -Recurse.'
 
-    Set-RedisAdministrativeTreeAcl -Path $stage
+    Assert-Throws -Action { Set-RedisAdministrativeTreeAcl -Path $stage } `
+        -Message 'Administrative ACL updates must reject nested junctions.'
+    $script:RedisPrefix = $stage
+    Assert-Throws -Action { Set-RedisAccessControl } `
+        -Message 'Installation ACL updates must reject nested junctions.'
     $canarySddlAfter = (Get-Acl -LiteralPath $canary).Sddl
     $canaryFileSddlAfter = (Get-Acl -LiteralPath $canaryFile).Sddl
     if ($canarySddlAfter -cne $canarySddlBefore -or $canaryFileSddlAfter -cne $canaryFileSddlBefore) {
-        throw 'Set-RedisAdministrativeTreeAcl altered the target of a directory junction.'
+        throw 'Recursive ACL operations altered the target of a directory junction.'
     }
 } finally {
     if ($null -ne $junction -and [IO.Directory]::Exists($junction)) {
