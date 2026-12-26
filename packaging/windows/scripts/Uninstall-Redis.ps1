@@ -117,9 +117,10 @@ try {
             }
             throw (Get-RedisText 'Refusing to remove an installation without valid managed state.' "拒绝删除没有有效受管理状态的安装。")
         }
-        Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse
         Stop-RedisServiceIfRunning
         Remove-RedisService
+        Lock-RedisWritableDirectories
+        Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse
         if ($Purge) {
             Remove-Item -LiteralPath $script:RedisPrefix -Recurse -Force
             Write-RedisInfo (Get-RedisText 'Removed Redis program, configuration, data, and logs.' "已删除 Redis 程序、配置、数据和日志。")

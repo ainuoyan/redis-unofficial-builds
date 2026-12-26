@@ -134,6 +134,8 @@ try {
         $updated = $false
         try {
             Stop-RedisServiceIfRunning
+            Lock-RedisWritableDirectories
+            Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse
             Copy-RedisProgramFiles -PackageRoot $packageRoot
             Set-RedisAccessControl
             & (Join-Path $script:RedisPrefix 'bin\RedisService.exe') --self-test
@@ -156,6 +158,8 @@ try {
                 # Never replace files beneath a child that could not be stopped.
                 Stop-RedisServiceIfRunning
                 if (-not $serviceWasPresent) { Remove-RedisService }
+                Lock-RedisWritableDirectories
+                Assert-NoReparsePoint -Path $script:RedisPrefix -Recurse
                 Assert-RedisBackupDirectory -Path $backup
                 foreach ($name in @('bin', 'scripts', 'PACKAGE-INFO', 'BUILD-INFO', 'LICENSE.txt', 'README.txt',
                         'THIRD_PARTY_NOTICES.md', 'UPSTREAM-CONTRIBUTOR-LICENSE.txt',
