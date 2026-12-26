@@ -253,6 +253,39 @@ class ResolveVersionsTests(unittest.TestCase):
         )
         self.assertEqual(complete["release_plans"][0]["action"], "skip_complete")
 
+    def test_repack_only_advances_a_complete_final_release_once(self) -> None:
+        self.release_config["release_tag_revisions"] = {"7.4.11": 2}
+        original = {"tag_name": "Redis-7.4.11", "assets": self.complete_assets("7.4.11")}
+        revised = dict(original, tag_name="Redis-7.4.11-r2")
+
+        def plan_for(inventory):
+            return resolver.resolve(
+                self.release_config, self.platform_config, self.parse_hashes(),
+                resolver.index_releases(inventory), dt.date(2026, 12, 26),
+                requested_series={"7.4"},
+            )
+
+        rows = plan_for([original])["version_matrix"]["include"]
+        self.assertEqual([row["release_tag"] for row in rows], ["Redis-7.4.11-r2"])
+        for inventory in ([original, revised], [revised, original]):
+            plan = plan_for(inventory)
+            self.assertEqual(plan["release_plans"][0]["action"], "skip_complete")
+            self.assertEqual(plan["version_matrix"]["include"], [])
+        for invalid in ({"draft": True}, {"prerelease": True}, {"assets": []}):
+            for inventory in ([dict(original, **invalid)], [original, dict(revised, **invalid)]):
+                plan = plan_for(inventory)
+                self.assertTrue(plan["release_plans"][0]["blocked"])
+                self.assertEqual(plan["version_matrix"]["include"], [])
+        with self.assertRaisesRegex(resolver.PlanError, "duplicate release tag"):
+            resolver.index_releases([original, revised, original])
+
+        self.release_config["release_tag_revisions"]["7.4.11"] = 4
+        self.assertTrue(plan_for([original])["release_plans"][0]["blocked"])
+        third = dict(original, tag_name="Redis-7.4.11-r3")
+        fourth = dict(original, tag_name="Redis-7.4.11-r4")
+        self.assertEqual(plan_for([third])["version_matrix"]["include"][0]["release_revision"], 4)
+        self.assertEqual(plan_for([fourth, third])["release_plans"][0]["action"], "skip_complete")
+
     def test_existing_release_under_unconfigured_revision_tag_is_blocked(self) -> None:
         releases = resolver.index_releases(
             [{

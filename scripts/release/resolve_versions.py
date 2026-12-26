@@ -488,6 +488,7 @@ def index_releases(data: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(data, list):
         raise PlanError("GitHub releases inventory must be a JSON array")
     indexed: dict[str, dict[str, Any]] = {}
+    seen_tags: set[str] = set()
     for release in data:
         if not isinstance(release, dict):
             raise PlanError("Invalid release object in GitHub inventory")
@@ -514,9 +515,9 @@ def index_releases(data: Any) -> dict[str, dict[str, Any]]:
             raise PlanError(
                 f"Noncanonical stable Redis release tag {tag}; expected {canonical_tag}"
             )
-        normalized = canonical_version
-        if normalized in indexed:
+        if tag in seen_tags:
             raise PlanError(f"GitHub inventory contains duplicate release tag {tag}")
+        seen_tags.add(tag)
         assets = release.get("assets", [])
         if not isinstance(assets, list):
             raise PlanError(f"GitHub release {tag} has an invalid assets value")
@@ -528,7 +529,11 @@ def index_releases(data: Any) -> dict[str, dict[str, Any]]:
             if name in names:
                 raise PlanError(f"GitHub release {tag} has duplicate asset name {name}")
             names.add(name)
-        indexed[normalized] = {
+        # Compare revisions numerically regardless of inventory order.
+        previous = indexed.get(canonical_version)
+        if previous and previous["tag_revision"] > tag_revision:
+            continue
+        indexed[canonical_version] = {
             "tag_name": tag,
             "tag_revision": tag_revision,
             "draft": release.get("draft", False),
@@ -660,13 +665,23 @@ def resolve(
         eol_date = dt.date.fromisoformat(eol_text) if eol_text else None
         eol = bool(stop_after_eol and eol_date is not None and as_of > eol_date)
         current_release = github_releases.get(version)
-        release_exists = current_release is not None
-        current_assets = current_release["assets"] if current_release else set()
         expected: list[str] = list(expected_release_assets(version))
         for platform in enabled_platforms:
             assets = expected_assets(version, prefix, platform)
             expected.extend(assets)
         expected_set = set(expected)
+        # Only a complete, final predecessor can advance to a configured revision.
+        if (
+            not eol
+            and current_release
+            and current_release["tag_revision"] + 1 == tag_revision
+            and not current_release["draft"]
+            and not current_release["prerelease"]
+            and current_release["assets"] == expected_set
+        ):
+            current_release = None
+        release_exists = current_release is not None
+        current_assets = current_release["assets"] if current_release else set()
         missing = sorted(expected_set - current_assets) if not eol else []
         unexpected = sorted(current_assets - expected_set) if release_exists else []
         blocked = False
